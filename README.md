@@ -1,7 +1,7 @@
 # awstate
 
 Snapshot the recent state of AWS RDS/Aurora, ElastiCache, EC2 Auto Scaling,
-ECS, Application Load Balancers, and CloudFront into a directory laid out for
+ECS, Application Load Balancers, CloudFront, and WAF into a directory laid out for
 analysis by a person or an AI model: inventory, CloudWatch metrics, logs,
 service events, CloudTrail configuration changes, and rule-based findings.
 
@@ -52,7 +52,7 @@ awstate --last 24h --fail-on warning --format json > run.json
 | option | default | purpose |
 |---|---|---|
 | `--last` / `--start`, `--end` | `24h` | time window (RFC 3339 for explicit bounds) |
-| `--services` | all | `rds,elasticache,asg,ecs,alb,cloudfront` |
+| `--services` | all | `rds,elasticache,asg,ecs,alb,cloudfront,waf` |
 | `--skip` | none | `metrics,logs,events` |
 | `--filter` | none | substrings a resource identifier must contain |
 | `-o, --output` | `./awstate-<ts>` | snapshot directory |
@@ -67,6 +67,19 @@ Credentials come from the standard AWS chain (`--profile`, `AWS_PROFILE`,
 SSO, environment, instance role). The run fails fast if they cannot be
 loaded; for SSO, run `aws sso login` first. CloudFront metrics, logs, and
 CloudTrail events are read from us-east-1 regardless of `--region`.
+
+### Inspecting a snapshot
+
+`awstate show` prints compact views of an existing snapshot, without `jq`:
+
+```sh
+awstate show metrics awstate-20261120T101500Z --service rds --sort p95
+awstate show events awstate-20261120T101500Z --service ecs --messages
+```
+
+`metrics` prints one line per metric (avg, max, p95, when the max occurred,
+datapoints; per-AZ series dropped). `events` groups events by source with
+counts and time ranges; `--messages` adds the distinct message templates.
 
 ## Output
 
@@ -106,13 +119,27 @@ manifest.json                     window, resources, details, metric summaries, 
 <service>/events.json             service events and CloudTrail changes
 <service>/<kind>/<id>/metrics.json  full time series per metric
 <service>/<kind>/<id>/logs/*.log    CloudWatch Logs, RDS log files, S3 access logs
+waf/web-acl/<name>/sampled-requests.json  weighted top IPs, countries, user agents, hosts, URIs per rule
 ```
+
+`summary.md` opens with a `Sections` list giving the line number of every
+heading, so one part can be read with `sed -n 'START,ENDp'`.
 
 All paths inside the snapshot are relative to its root. In `metrics.json`
 each series has `columns` (`time, avg, min, max`, or `time, sum, min, max`
 for count-like metrics fetched as sums) and one `rows` entry per period.
 Metrics are discovered with `ListMetrics`, so every metric a resource
 publishes is included, not a fixed list.
+
+For RDS PostgreSQL, `manifest.json` also carries a `log_analysis` per
+resource: log messages with ids and numbers masked, counted (top 25, plus
+those seen at most three times), lines per hour, and minutes with bursts of
+`Connection reset by peer`.
+
+WAF covers CloudFront-scope web ACLs (us-east-1): rules and actions, logging
+destination, request metrics per rule, the ACL's log group, and samples of
+what each rule matched. WAF only keeps samples for three hours, so a window
+that ends earlier gets none.
 
 Snapshots can contain database and access logs; `/awstate-*/` is
 git-ignored.
@@ -135,7 +162,24 @@ name, and a `message`. Examples:
   `mutable-image-tag`
 - ALB: `targets-unhealthy`, `target-group-empty`, `connections-rejected`,
   `target-connection-errors`, `elb-5xx`, `target-5xx`
-- CloudFront: `error-rate-5xx`, `error-rate-4xx`
+- CloudFront: `error-rate-5xx`, `error-rate-4xx` (judged only over periods
+  with at least 20 requests; a spike on fewer is reported as info with its
+  request count)
+- WAF: `waf-block-share`, `waf-logging-off`
+- RDS PostgreSQL: `pg-log-cluster` (an error message mostly within one hour)
+- Across services, from events and metric series:
+  - `churn-replacement`: instances replaced after a Spot interruption or
+    instance refresh, with the ECS task stops, drains, and starts that
+    followed. ECS `tasks-below-desired`, `tasks-stopped`, and
+    `task-start-failures` warnings on services it affected are demoted to
+    info and say why.
+  - `edge-origin-gap`: CloudFront saw at least three times the requests the
+    load balancers did, and many were 4xx (cache or WAF 403s, not the app).
+  - `cf-origin-tls`: CloudFront 5xx in the same periods as ALB
+    `ClientTLSNegotiationErrorCount`, with no 5xx from the load balancer
+    itself (failed CloudFront to origin TLS).
+  - `connection-resets-task-stop`: PostgreSQL `Connection reset by peer`
+    bursts within two minutes of an ECS task stop or deployment.
 - `collection-incomplete` when some data could not be collected
 
 Thresholds are constants at the top of `src/findings.rs`.
@@ -144,7 +188,8 @@ Thresholds are constants at the top of `src/findings.rs`.
 
 `iam-policy.json` is a read-only policy covering everything the tool calls:
 CloudWatch metrics and logs, RDS, ElastiCache, Auto Scaling, ECS, ECR,
-ELB, CloudFront, CloudTrail `LookupEvents`, and `s3:GetObject`/`ListBucket`
+ELB, CloudFront, WAF (`ListWebACLs`, `GetWebACL`, `GetSampledRequests`,
+`GetLoggingConfiguration`), CloudTrail `LookupEvents`, and `s3:GetObject`/`ListBucket`
 for access logs (plus `GetBucketLocation`). Missing permissions are not fatal; the affected parts are
 listed as collection issues.
 

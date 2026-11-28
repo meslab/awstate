@@ -310,7 +310,46 @@ fn render_summary(
             let _ = writeln!(md, "- **{}**: {}", issue.scope, one_line(&issue.error));
         }
     }
-    md
+    with_section_index(&md)
+}
+
+/// Inserts a list of every heading with its line number before the
+/// findings, so a reader of a very long summary can jump with `sed -n`.
+fn with_section_index(md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let Some(insert_at) = lines.iter().position(|l| *l == "## Findings") else {
+        return md.to_owned();
+    };
+    let headings: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("## ") || l.starts_with("### "))
+        .map(|(i, l)| (i, *l))
+        .collect();
+    let mut block = vec![
+        "## Sections".to_owned(),
+        String::new(),
+        "Line numbers in this file, for reading one part with `sed -n 'START,ENDp'`:".to_owned(),
+        String::new(),
+    ];
+    let block_len = block.len() + headings.len() + 1;
+    block.extend(headings.iter().map(|(i, text)| {
+        let line = i + 1 + if *i >= insert_at { block_len } else { 0 };
+        format!("- {text}: line {line}")
+    }));
+    block.push(String::new());
+
+    let mut out = String::with_capacity(md.len() + block_len * 40);
+    for line in lines[..insert_at]
+        .iter()
+        .copied()
+        .chain(block.iter().map(String::as_str))
+        .chain(lines[insert_at..].iter().copied())
+    {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 fn render_findings(md: &mut String, findings: &[Finding]) {
@@ -487,7 +526,7 @@ fn group_events(events: &[Event]) -> Vec<EventGroup<'_>> {
 
 /// A message with every alphanumeric run that contains a digit replaced by
 /// `#`, so instance ids, task ids, counts, and timestamps compare equal.
-fn template(message: &str) -> String {
+pub fn template(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| {
@@ -531,7 +570,7 @@ fn cell(text: &str) -> String {
 }
 
 /// Compact number formatting for summary tables.
-fn fmt_num(v: f64) -> String {
+pub fn fmt_num(v: f64) -> String {
     let abs = v.abs();
     if abs == 0.0 || !v.is_finite() {
         return if v.is_finite() {
@@ -673,6 +712,27 @@ mod tests {
         assert_eq!(json["finding_counts"]["critical"], 1);
         assert_eq!(json["findings"][0]["check"], "storage-low");
         assert_eq!(json["collection_issues"][0]["error"], "AccessDenied");
+    }
+
+    #[test]
+    fn section_index_lists_headings_with_their_final_line_numbers() {
+        let md = "# Title\n\nintro\n\n## Findings\n\nnone\n\n## rds\n\n### instance `db`\n\nbody\n";
+        let indexed = with_section_index(md);
+        let lines: Vec<&str> = indexed.lines().collect();
+
+        let entries: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("- ## ") || l.starts_with("- ### "))
+            .collect();
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            let (heading, number) = entry[2..].rsplit_once(": line ").unwrap();
+            assert_eq!(lines[number.parse::<usize>().unwrap() - 1], heading);
+        }
+        assert!(indexed.starts_with("# Title\n\nintro\n\n## Sections\n"));
+        assert!(indexed.ends_with("body\n"));
+        assert_eq!(with_section_index("no headings\n"), "no headings\n");
     }
 
     #[test]

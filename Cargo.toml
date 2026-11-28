@@ -2,7 +2,7 @@
 name = "awstate"
 version = "0.1.0"
 edition = "2024"
-description = "Snapshot AWS RDS, ElastiCache, ASG, ECS, ALB and CloudFront state for analysis"
+description = "Snapshot AWS RDS, ElastiCache, ASG, ECS, ALB, CloudFront and WAF state for analysis"
 license = "MIT"
 repository = "https://github.com/meslab/awstate"
 homepage = "https://github.com/meslab/awstate"
@@ -25,6 +25,7 @@ aws-sdk-elasticache = "1.131.0"
 aws-sdk-elasticloadbalancingv2 = "1.137.0"
 aws-sdk-rds = "1.162.0"
 aws-sdk-s3 = "1.160.0"
+aws-sdk-wafv2 = "1.146.0"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
 flate2 = "1.1.11"

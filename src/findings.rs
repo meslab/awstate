@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::Severity;
+use crate::correlate;
+use crate::metrics::percentile;
 use crate::model::{Event, Issue, MetricSummary, Resource, ServiceReport};
 
 /// Sustained CPU above this (p95 of per-period averages, percent) is flagged.
@@ -33,6 +35,14 @@ const CDN_5XX_P95_PERCENT: f64 = 1.0;
 const CDN_5XX_PEAK_PERCENT: f64 = 5.0;
 /// `CloudFront` 4xx error rate (p95, percent) worth knowing about.
 const CDN_4XX_P95_PERCENT: f64 = 10.0;
+/// Error rates of periods with fewer requests than this are noise: one
+/// failed request out of three reads as 33%.
+const CDN_MIN_REQUESTS: f64 = 20.0;
+/// A message of at least this severity, mostly in one hour, is worth a look.
+const PG_CLUSTER_MIN_COUNT: usize = 5;
+const PG_CLUSTER_SHARE: f64 = 0.8;
+/// Share of a web ACL's requests blocked that is worth knowing about.
+const WAF_BLOCK_SHARE: f64 = 0.10;
 /// RDS event categories that mean something went wrong.
 const RDS_TROUBLE_CATEGORIES: [&str; 4] = ["failover", "failure", "low storage", "recovery"];
 
@@ -70,6 +80,7 @@ pub fn evaluate(services: &[(&str, ServiceReport)], issues: &[Issue]) -> Vec<Fin
                 ("asg", _) => asg(r, &report.events, &mut push),
                 ("alb", _) => alb(r, &mut push),
                 ("cloudfront", _) => cloudfront(r, &mut push),
+                ("waf", _) => waf(r, &mut push),
                 _ => {}
             }
         }
@@ -79,6 +90,11 @@ pub fn evaluate(services: &[(&str, ServiceReport)], issues: &[Issue]) -> Vec<Fin
             _ => {}
         }
     }
+    let correlation = correlate::evaluate(services);
+    for f in &mut out {
+        explain_by_churn(f, &correlation.churned_services);
+    }
+    out.extend(correlation.findings);
     if !issues.is_empty() {
         out.push(Finding {
             severity: Severity::Info,
@@ -100,6 +116,24 @@ pub fn evaluate(services: &[(&str, ServiceReport)], issues: &[Issue]) -> Vec<Fin
         ))
     });
     out
+}
+
+/// ECS problems on a service whose tasks an instance replacement stopped are
+/// its side effect, not a separate warning.
+fn explain_by_churn(f: &mut Finding, churned: &BTreeMap<String, String>) {
+    let explainable = [
+        "tasks-below-desired",
+        "tasks-stopped",
+        "task-start-failures",
+    ];
+    if f.service == "ecs"
+        && f.severity == Severity::Warning
+        && explainable.contains(&f.check)
+        && let Some(episode) = churned.get(&f.resource)
+    {
+        f.severity = Severity::Info;
+        f.message = format!("likely side effect of {episode}: {}", f.message);
+    }
 }
 
 /// Receives one finding: severity, resource id, check name, message.
@@ -338,6 +372,7 @@ fn rds(r: &Resource, push: &mut Push) {
             );
         }
     }
+    pg_log_clusters(r, push);
     if let Some(credits) = metric(r, "CPUCreditBalance")
         && credits.min <= 0.0
     {
@@ -364,6 +399,37 @@ fn rds(r: &Resource, push: &mut Push) {
                 swap.p95 / 1e6
             ),
         );
+    }
+}
+
+/// Errors that mostly happen within one hour: an incident rather than
+/// background noise.
+fn pg_log_clusters(r: &Resource, push: &mut Push) {
+    let Some(analysis) = &r.log_analysis else {
+        return;
+    };
+    for m in analysis
+        .top_messages
+        .iter()
+        .chain(&analysis.rare_messages)
+        .filter(|m| matches!(m.level.as_str(), "ERROR" | "FATAL" | "PANIC"))
+    {
+        let Some(hour) = &m.peak_hour else {
+            continue;
+        };
+        #[allow(clippy::cast_precision_loss)] // log line counts are far below 2^52
+        let share = m.peak_hour_count as f64 / m.count as f64;
+        if m.count >= PG_CLUSTER_MIN_COUNT && share >= PG_CLUSTER_SHARE {
+            push(
+                Severity::Info,
+                &r.id,
+                "pg-log-cluster",
+                format!(
+                    "{} {} line(s) of \"{}\", {} of them in the hour of {hour}",
+                    m.count, m.level, m.message, m.peak_hour_count
+                ),
+            );
+        }
     }
 }
 
@@ -685,14 +751,15 @@ fn cloudfront(r: &Resource, push: &mut Push) {
             format!("status is {status}; a configuration change is still propagating"),
         );
     }
-    if let Some(rate) = metric(r, "5xxErrorRate") {
+    if let Some(rate) = cdn_rate(r, "5xxErrorRate") {
+        let volume = rate.volume_note();
         if rate.p95 >= CDN_5XX_P95_PERCENT {
             push(
                 Severity::Warning,
                 &r.id,
                 "error-rate-5xx",
                 format!(
-                    "5xx error rate p95 {:.1}% (avg {:.2}%, max {:.1}% at {})",
+                    "5xx error rate p95 {:.1}% (avg {:.2}%, max {:.1}% at {}{volume})",
                     rate.p95, rate.avg, rate.max, rate.max_at
                 ),
             );
@@ -702,13 +769,25 @@ fn cloudfront(r: &Resource, push: &mut Push) {
                 &r.id,
                 "error-rate-5xx",
                 format!(
-                    "5xx error rate spiked to {:.1}% at {}",
+                    "5xx error rate spiked to {:.1}% at {}{volume}",
                     rate.max, rate.max_at
+                ),
+            );
+        } else if let Some((peak, at, requests)) = &rate.low_volume_peak
+            && *peak >= CDN_5XX_PEAK_PERCENT
+        {
+            push(
+                Severity::Info,
+                &r.id,
+                "error-rate-5xx",
+                format!(
+                    "5xx error rate reached {peak:.1}% at {at} on only {requests:.0} request(s), \
+                     below {CDN_MIN_REQUESTS:.0} per period; ignored as low volume"
                 ),
             );
         }
     }
-    if let Some(rate) = metric(r, "4xxErrorRate")
+    if let Some(rate) = cdn_rate(r, "4xxErrorRate")
         && rate.p95 >= CDN_4XX_P95_PERCENT
     {
         push(
@@ -716,9 +795,152 @@ fn cloudfront(r: &Resource, push: &mut Push) {
             &r.id,
             "error-rate-4xx",
             format!(
-                "4xx error rate p95 {:.1}% (max {:.1}% at {})",
-                rate.p95, rate.max, rate.max_at
+                "4xx error rate p95 {:.1}% (max {:.1}% at {}{})",
+                rate.p95,
+                rate.max,
+                rate.max_at,
+                rate.volume_note()
             ),
+        );
+    }
+}
+
+/// An error-rate metric judged only over periods with real traffic.
+struct CdnRate {
+    p95: f64,
+    avg: f64,
+    max: f64,
+    max_at: String,
+    requests_at_max: Option<f64>,
+    /// Highest rate among periods too quiet to count: rate, time, requests.
+    low_volume_peak: Option<(f64, String, f64)>,
+}
+
+impl CdnRate {
+    fn volume_note(&self) -> String {
+        self.requests_at_max
+            .map_or_else(String::new, |n| format!(", {n:.0} requests"))
+    }
+}
+
+/// Per-period `(time, rate, requests)` for an error-rate metric, when the
+/// distribution's request series is available too.
+fn cdn_periods(r: &Resource, name: &str) -> Option<Vec<(String, f64, f64)>> {
+    let rates = r.series(name)?;
+    let requests: BTreeMap<&str, f64> = r
+        .series("Requests")?
+        .rows
+        .iter()
+        .filter_map(|(t, v, _, _)| Some((t.as_str(), (*v)?)))
+        .collect();
+    Some(
+        rates
+            .rows
+            .iter()
+            .filter_map(|(t, v, _, _)| {
+                Some((
+                    t.clone(),
+                    (*v)?,
+                    requests.get(t.as_str()).copied().unwrap_or(0.0),
+                ))
+            })
+            .collect(),
+    )
+}
+
+fn cdn_rate(r: &Resource, name: &str) -> Option<CdnRate> {
+    let Some(periods) = cdn_periods(r, name) else {
+        let m = metric(r, name)?;
+        return Some(CdnRate {
+            p95: m.p95,
+            avg: m.avg,
+            max: m.max,
+            max_at: m.max_at.clone(),
+            requests_at_max: None,
+            low_volume_peak: None,
+        });
+    };
+    let (real, quiet): (Vec<_>, Vec<_>) = periods
+        .into_iter()
+        .partition(|(_, _, requests)| *requests >= CDN_MIN_REQUESTS);
+    let peak_of = |rows: &[(String, f64, f64)]| {
+        rows.iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(t, rate, requests)| (*rate, t.clone(), *requests))
+    };
+    let low_volume_peak = peak_of(&quiet).filter(|(rate, _, _)| *rate > 0.0);
+    let Some((max, max_at, requests)) = peak_of(&real) else {
+        return Some(CdnRate {
+            p95: 0.0,
+            avg: 0.0,
+            max: 0.0,
+            max_at: String::new(),
+            requests_at_max: None,
+            low_volume_peak,
+        });
+    };
+    let mut sorted: Vec<f64> = real.iter().map(|(_, rate, _)| *rate).collect();
+    sorted.sort_by(f64::total_cmp);
+    #[allow(clippy::cast_precision_loss)] // period counts are far below 2^52
+    let avg = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    Some(CdnRate {
+        p95: percentile(&sorted, 95),
+        avg,
+        max,
+        max_at,
+        requests_at_max: Some(requests),
+        low_volume_peak,
+    })
+}
+
+/// Share of all requests answered with the error class of `name`
+/// (`4xxErrorRate`), weighting each period's rate by its traffic.
+pub fn cdn_error_share(r: &Resource, name: &str) -> Option<f64> {
+    let periods = cdn_periods(r, name)?;
+    let total: f64 = periods.iter().map(|(_, _, n)| n).sum();
+    (total > 0.0).then(|| {
+        periods
+            .iter()
+            .map(|(_, rate, n)| rate / 100.0 * n)
+            .sum::<f64>()
+            / total
+    })
+}
+
+/// Blocked share of a web ACL's traffic, rule logging, and sampling notes.
+fn waf(r: &Resource, push: &mut Push) {
+    let all_rules = |name: &str| {
+        r.metrics
+            .iter()
+            .find(|m| m.name == name && m.dimensions.get("Rule").is_some_and(|rule| rule == "ALL"))
+            .and_then(|m| m.summary.total)
+    };
+    if let (Some(blocked), Some(allowed)) =
+        (all_rules("BlockedRequests"), all_rules("AllowedRequests"))
+    {
+        let share = blocked / (blocked + allowed).max(1.0);
+        if blocked > 0.0 && share >= WAF_BLOCK_SHARE {
+            push(
+                Severity::Info,
+                &r.id,
+                "waf-block-share",
+                format!(
+                    "{:.1}% of requests were blocked ({blocked:.0} of {:.0}); see the web ACL's \
+                     rule metrics and sampled requests",
+                    share * 100.0,
+                    blocked + allowed
+                ),
+            );
+        }
+    }
+    if array(&r.details["logging"]["destinations"]).is_empty() {
+        push(
+            Severity::Info,
+            &r.id,
+            "waf-logging-off",
+            "the web ACL has no logging destination, so blocked requests cannot be inspected \
+             after the fact"
+                .to_owned(),
         );
     }
 }
@@ -779,6 +1001,8 @@ mod tests {
             metrics: Vec::new(),
             logs: Vec::new(),
             notes: Vec::new(),
+            log_analysis: None,
+            series: Vec::new(),
         }
     }
 
@@ -1085,6 +1309,252 @@ mod tests {
         assert_eq!(
             checks("cloudfront", vec![r], Vec::new()),
             ["error-rate-5xx", "status"]
+        );
+    }
+
+    fn with_series(mut r: Resource, name: &str, rows: &[(&str, f64)]) -> Resource {
+        let head = MetricHead {
+            namespace: "AWS/X".to_owned(),
+            name: name.to_owned(),
+            dimensions: BTreeMap::new(),
+            statistic: None,
+            summary: summary(1.0, 0.0, 100.0, 100.0),
+        };
+        r.metrics.push(head.clone());
+        r.series.push(crate::model::MetricSeries {
+            head,
+            period_seconds: 300,
+            columns: ["time", "avg", "min", "max"],
+            rows: rows
+                .iter()
+                .map(|(t, v)| ((*t).to_owned(), Some(*v), None, None))
+                .collect(),
+        });
+        r
+    }
+
+    fn distribution(requests: &[(&str, f64)], rate_5xx: &[(&str, f64)]) -> Resource {
+        let r = resource(
+            "cloudfront",
+            "distribution",
+            "E1",
+            json!({"enabled": true, "status": "Deployed"}),
+        );
+        let r = with_series(r, "Requests", requests);
+        with_series(r, "5xxErrorRate", rate_5xx)
+    }
+
+    #[test]
+    fn cloudfront_error_spikes_on_tiny_request_counts_are_not_warnings() {
+        let r = distribution(
+            &[("t1", 2.0), ("t2", 500.0), ("t3", 500.0)],
+            &[("t1", 100.0), ("t2", 0.0), ("t3", 0.5)],
+        );
+        let findings = evaluate(
+            &[(
+                "cloudfront",
+                ServiceReport {
+                    resources: vec![r],
+                    events: Vec::new(),
+                },
+            )],
+            &[],
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(
+            findings[0]
+                .message
+                .starts_with("5xx error rate reached 100.0% at t1 on only 2 request(s)"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn cloudfront_error_bursts_with_real_traffic_still_warn_and_show_volume() {
+        let r = distribution(
+            &[("t1", 500.0), ("t2", 500.0)],
+            &[("t1", 20.0), ("t2", 0.0)],
+        );
+        let findings = evaluate(
+            &[(
+                "cloudfront",
+                ServiceReport {
+                    resources: vec![r],
+                    events: Vec::new(),
+                },
+            )],
+            &[],
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert!(
+            findings[0]
+                .message
+                .ends_with("max 20.0% at t1, 500 requests)")
+        );
+    }
+
+    #[test]
+    fn cloudfront_without_request_series_falls_back_to_summaries() {
+        let r = resource("cloudfront", "distribution", "E1", json!({"enabled": true}));
+        let r = with_metric(r, "5xxErrorRate", summary(0.8, 0.0, 12.0, 2.5));
+        assert_eq!(
+            checks("cloudfront", vec![r], Vec::new()),
+            ["error-rate-5xx"]
+        );
+    }
+
+    #[test]
+    fn error_share_weights_rates_by_traffic() {
+        let r = distribution(
+            &[("t1", 900.0), ("t2", 100.0)],
+            &[("t1", 0.0), ("t2", 50.0)],
+        );
+        let r = with_series(r, "4xxErrorRate", &[("t1", 0.0), ("t2", 50.0)]);
+        assert!((cdn_error_share(&r, "4xxErrorRate").unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(cdn_error_share(&r, "3xxErrorRate"), None);
+    }
+
+    #[test]
+    fn ecs_warnings_after_instance_churn_are_demoted_with_the_cause() {
+        let at = |time: &str, source_type: &str, source: &str, text: &str| Event {
+            time: Some(time.to_owned()),
+            source_type: Some(source_type.to_owned()),
+            source: Some(source.to_owned()),
+            categories: vec!["Successful".to_owned()],
+            message: Some(text.to_owned()),
+        };
+        let service = |id: &str| {
+            resource(
+                "ecs",
+                "service",
+                id,
+                json!({"desired": 2, "running": 1, "containers": [], "deployments": []}),
+            )
+        };
+        let asg = ServiceReport {
+            resources: Vec::new(),
+            events: vec![at(
+                "2026-11-17T10:00:00Z",
+                "auto-scaling-group",
+                "g",
+                "Terminating EC2 instance: i-1 | instance refresh",
+            )],
+        };
+        let ecs = ServiceReport {
+            resources: vec![service("c/web"), service("c/other")],
+            events: vec![at(
+                "2026-11-17T10:02:00Z",
+                "ecs-service",
+                "c/web",
+                "(service web) has stopped 1 running tasks: (task a).",
+            )],
+        };
+        let findings = evaluate(&[("asg", asg), ("ecs", ecs)], &[]);
+        let got: Vec<_> = findings
+            .iter()
+            .map(|f| (f.check, f.resource.as_str(), f.severity))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("tasks-below-desired", "c/other", Severity::Warning),
+                ("churn-replacement", "g", Severity::Info),
+                ("tasks-below-desired", "c/web", Severity::Info),
+            ]
+        );
+        let web = findings
+            .iter()
+            .find(|f| f.resource == "c/web" && f.check == "tasks-below-desired")
+            .unwrap();
+        assert!(web.message.starts_with(
+            "likely side effect of instance refresh of asg g at 2026-11-17T10:00:00Z: 1 of 2"
+        ));
+    }
+
+    #[test]
+    fn postgres_errors_concentrated_in_one_hour_are_flagged() {
+        use crate::pglog::{LogAnalysis, MessageCount};
+        let message = |level: &str, text: &str, count: usize, peak: usize| MessageCount {
+            level: level.to_owned(),
+            message: text.to_owned(),
+            count,
+            peak_hour: Some("2026-11-17T10".to_owned()),
+            peak_hour_count: peak,
+        };
+        let mut r = resource(
+            "instance",
+            "rds",
+            "db",
+            json!({"status": "available", "backup_retention_days": 7}),
+        );
+        r.log_analysis = Some(LogAnalysis {
+            lines: 100,
+            top_messages: vec![
+                message("LOG", "checkpoint complete", 90, 90),
+                message("ERROR", "deadlock detected", 10, 9),
+                message("ERROR", "spread out", 10, 3),
+                message("FATAL", "too few", 2, 2),
+            ],
+            ..LogAnalysis::default()
+        });
+        let findings = evaluate(
+            &[(
+                "rds",
+                ServiceReport {
+                    resources: vec![r],
+                    events: Vec::new(),
+                },
+            )],
+            &[],
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].check, "pg-log-cluster");
+        assert_eq!(
+            findings[0].message,
+            "10 ERROR line(s) of \"deadlock detected\", 9 of them in the hour of 2026-11-17T10"
+        );
+    }
+
+    #[test]
+    fn waf_reports_heavy_blocking_and_missing_logging() {
+        let acl = |blocked: f64, allowed: f64, destinations: Value| {
+            let mut r = resource(
+                "web-acl",
+                "waf",
+                "app",
+                json!({"logging": {"destinations": destinations}}),
+            );
+            for (name, total) in [("BlockedRequests", blocked), ("AllowedRequests", allowed)] {
+                r.metrics.push(MetricHead {
+                    namespace: "AWS/WAFV2".to_owned(),
+                    name: name.to_owned(),
+                    dimensions: BTreeMap::from([
+                        ("WebACL".to_owned(), "app".to_owned()),
+                        ("Rule".to_owned(), "ALL".to_owned()),
+                    ]),
+                    statistic: Some("Sum"),
+                    summary: MetricSummary {
+                        total: Some(total),
+                        ..summary(1.0, 0.0, 1.0, 1.0)
+                    },
+                });
+            }
+            r
+        };
+        assert_eq!(
+            checks("waf", vec![acl(300.0, 700.0, json!(["arn"]))], Vec::new()),
+            ["waf-block-share"]
+        );
+        assert_eq!(
+            checks("waf", vec![acl(10.0, 990.0, json!([]))], Vec::new()),
+            ["waf-logging-off"]
+        );
+        assert_eq!(
+            checks("waf", vec![acl(0.0, 0.0, json!(["arn"]))], Vec::new()),
+            [] as [&str; 0]
         );
     }
 

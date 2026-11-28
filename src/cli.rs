@@ -10,11 +10,17 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use clap::{Parser, ValueEnum};
 
-/// Pull RDS, ElastiCache, EC2 Auto Scaling, ECS, Application Load Balancer, and CloudFront
-/// metrics, logs, and events for a time window into a directory laid out for AI analysis.
+use crate::show::SortKey;
+
+/// Pull RDS, ElastiCache, EC2 Auto Scaling, ECS, Application Load Balancer, CloudFront, and
+/// WAF metrics, logs, and events for a time window into a directory laid out for AI analysis.
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 pub struct Args {
+    /// Inspect an existing snapshot instead of collecting a new one.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Length of the window ending now (or at --end), e.g. 24h, 90m, 7d.
     #[arg(long, default_value = "24h", value_parser = humantime::parse_duration, conflicts_with = "start")]
     pub last: Duration,
@@ -36,7 +42,7 @@ pub struct Args {
     pub profile: Option<String>,
 
     /// Services to collect.
-    #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Service::Rds, Service::Elasticache, Service::Asg, Service::Ecs, Service::Alb, Service::Cloudfront])]
+    #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Service::Rds, Service::Elasticache, Service::Asg, Service::Ecs, Service::Alb, Service::Cloudfront, Service::Waf])]
     pub services: Vec<Service>,
 
     /// Data kinds to skip.
@@ -117,6 +123,48 @@ pub enum Service {
     Alb,
     /// Amazon CloudFront distributions.
     Cloudfront,
+    /// AWS WAF web ACLs in CloudFront scope.
+    Waf,
+}
+
+/// Commands other than collecting a snapshot.
+#[derive(Debug, clap::Subcommand)]
+pub enum Command {
+    /// Print a compact view of a snapshot: one line per metric, or events
+    /// grouped by source.
+    Show(ShowArgs),
+}
+
+/// Arguments of the show command.
+#[derive(Debug, clap::Args)]
+pub struct ShowArgs {
+    /// What to print.
+    #[arg(value_enum)]
+    pub what: ShowKind,
+
+    /// Snapshot directory, as printed by a collection run.
+    pub snapshot: PathBuf,
+
+    /// Only this service (rds, elasticache, asg, ecs, alb, cloudfront, waf).
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// Order of the metrics of each resource.
+    #[arg(long, value_enum, default_value_t = SortKey::Max)]
+    pub sort: SortKey,
+
+    /// With events: also list the distinct messages with counts.
+    #[arg(long)]
+    pub messages: bool,
+}
+
+/// A view of a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShowKind {
+    /// One line per metric with avg, max, p95, and when the max occurred.
+    Metrics,
+    /// Events grouped by source with counts and time ranges.
+    Events,
 }
 
 /// Which lines of S3 access logs to keep.

@@ -242,7 +242,7 @@ fn zero_since(points: &Points) -> Option<String> {
 }
 
 /// Nearest-rank percentile of an ascending, non-empty slice.
-fn percentile(sorted: &[f64], pct: usize) -> f64 {
+pub fn percentile(sorted: &[f64], pct: usize) -> f64 {
     let rank = (sorted.len() * pct).div_ceil(100).max(1);
     sorted[rank.min(sorted.len()) - 1]
 }

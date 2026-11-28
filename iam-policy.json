@@ -117,6 +117,17 @@
       "Resource": "*"
     },
     {
+      "Sid": "WafRead",
+      "Effect": "Allow",
+      "Action": [
+        "wafv2:ListWebACLs",
+        "wafv2:GetWebACL",
+        "wafv2:GetSampledRequests",
+        "wafv2:GetLoggingConfiguration"
+      ],
+      "Resource": "*"
+    },
+    {
       "Sid": "CloudTrailChanges",
       "Effect": "Allow",
       "Action": [

@@ -35,6 +35,8 @@ pub async fn collect_one(ctx: &Ctx, spec: Spec) -> Resource {
         metrics: Vec::new(),
         logs: Vec::new(),
         notes: spec.notes,
+        log_analysis: None,
+        series: Vec::new(),
     };
 
     if ctx.metrics && !spec.metric_sources.is_empty() {
@@ -57,7 +59,8 @@ pub async fn collect_one(ctx: &Ctx, spec: Spec) -> Resource {
         match collected {
             Ok((series, file)) => {
                 resource.metrics_file = file;
-                resource.metrics = series.into_iter().map(|s| s.head).collect();
+                resource.metrics = series.iter().map(|s| s.head.clone()).collect();
+                resource.series = series;
             }
             Err(err) => ctx.issues.record(format!("{scope} metrics"), &err),
         }
