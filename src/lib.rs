@@ -10,6 +10,7 @@ pub mod cli;
 mod cloudfront;
 mod cloudtrail;
 mod collect;
+mod correlate;
 mod ecr;
 mod ecs;
 mod elasticache;
@@ -17,8 +18,11 @@ mod findings;
 mod logs;
 mod metrics;
 mod model;
+mod pglog;
 mod rds;
 mod report;
+pub mod show;
+mod waf;
 
 use std::path::PathBuf;
 
@@ -124,12 +128,22 @@ async fn collect_services(
 
     let want_alb = args.services.contains(&Service::Alb);
     let want_cloudfront = args.services.contains(&Service::Cloudfront);
+    let want_waf = args.services.contains(&Service::Waf);
+    let waf_client = aws_sdk_wafv2::Client::new(us_east_1);
     let alb_client = aws_sdk_elasticloadbalancingv2::Client::new(config);
     let cloudfront_client = aws_sdk_cloudfront::Client::new(us_east_1);
     let trail_client = aws_sdk_cloudtrail::Client::new(config);
     let trail_us_east_1_client = aws_sdk_cloudtrail::Client::new(us_east_1);
 
-    let (rds_report, elasticache_report, asg_report, ecs_report, alb_report, cloudfront_report) = tokio::join!(
+    let (
+        rds_report,
+        elasticache_report,
+        asg_report,
+        ecs_report,
+        alb_report,
+        cloudfront_report,
+        waf_report,
+    ) = tokio::join!(
         async {
             if want_rds {
                 Some(rds::collect(ctx, &rds_client).await)
@@ -172,6 +186,13 @@ async fn collect_services(
             } else {
                 None
             }
+        },
+        async {
+            if want_waf {
+                Some(waf::collect(ctx, &waf_client).await)
+            } else {
+                None
+            }
         }
     );
 
@@ -182,6 +203,7 @@ async fn collect_services(
         ("ecs", ecs_report),
         ("alb", alb_report),
         ("cloudfront", cloudfront_report),
+        ("waf", waf_report),
     ]
     .into_iter()
     .filter_map(|(name, report)| Some((name, report?)))
@@ -310,6 +332,36 @@ mod tests {
         );
         let a = args(&["--metric-period", "90"]);
         assert!(resolve_metric_period(&a, resolve_window(&a).unwrap()).is_err());
+    }
+
+    #[test]
+    fn waf_is_collected_by_default_and_can_be_selected() {
+        assert!(args(&[]).services.contains(&Service::Waf));
+        assert_eq!(args(&["--services", "waf"]).services, [Service::Waf]);
+    }
+
+    #[test]
+    fn show_is_a_subcommand_that_takes_a_snapshot_directory() {
+        let a = args(&[
+            "show",
+            "metrics",
+            "snap",
+            "--service",
+            "rds",
+            "--sort",
+            "p95",
+        ]);
+        let Some(cli::Command::Show(show)) = a.command else {
+            panic!("expected the show command");
+        };
+        assert_eq!(show.what, cli::ShowKind::Metrics);
+        assert_eq!(show.snapshot, std::path::PathBuf::from("snap"));
+        assert_eq!(show.service.as_deref(), Some("rds"));
+        assert_eq!(show.sort, show::SortKey::P95);
+        assert!(args(&[]).command.is_none());
+        assert!(
+            Args::try_parse_from(["awstate", "--last", "2h", "show", "events", "snap"]).is_err()
+        );
     }
 
     #[test]

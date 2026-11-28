@@ -1,11 +1,15 @@
 use anyhow::Result;
 use clap::Parser;
 
-use awstate::cli::{Args, OutputFormat};
+use awstate::cli::{Args, Command, OutputFormat};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::Show(show)) = &args.command {
+        print!("{}", awstate::show::run(show)?);
+        return Ok(());
+    }
 
     let level = match args.verbose {
         0 => "warn",

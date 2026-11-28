@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::access_logs::{AccessLogReader, AccessLogSource};
 use crate::cli::AccessLogLines;
+use crate::pglog::LogAnalysis;
 
 /// The time window being collected.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -258,6 +259,23 @@ pub struct Resource {
     pub logs: Vec<LogCapture>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_analysis: Option<LogAnalysis>,
+    /// Full series, kept in memory for cross-metric checks; the series are
+    /// already on disk in `metrics_file`.
+    #[serde(skip)]
+    pub series: Vec<MetricSeries>,
+}
+
+impl Resource {
+    /// The resource's own series by metric name: the one with the fewest
+    /// extra dimensions.
+    pub fn series(&self, name: &str) -> Option<&MetricSeries> {
+        self.series
+            .iter()
+            .filter(|s| s.head.name == name)
+            .min_by_key(|s| s.head.dimensions.len())
+    }
 }
 
 /// Identity and summary statistics of one metric, without its datapoints.

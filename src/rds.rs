@@ -13,6 +13,7 @@ use crate::model::{
     Ctx, Event, LogCapture, LogSource, MetricSource, Resource, ServiceReport, Spec, iso,
     iso_millis, sanitize,
 };
+use crate::pglog::{self, LogAnalysis};
 
 const SERVICE: &str = "rds";
 const NAMESPACE: &str = "AWS/RDS";
@@ -85,6 +86,9 @@ async fn collect_resources(ctx: &Ctx, client: &Client) -> Vec<Resource> {
                         .record(format!("rds/instance/{} log files", resource.id), &err),
                 }
             }
+            if is_postgres(&resource) {
+                resource.log_analysis = analyze_logs(ctx, &resource).await;
+            }
             resource
         })
         .buffer_unordered(ctx.concurrency)
@@ -92,6 +96,31 @@ async fn collect_resources(ctx: &Ctx, client: &Client) -> Vec<Resource> {
         .await;
     resources.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
     resources
+}
+
+fn is_postgres(resource: &Resource) -> bool {
+    resource.details["engine"]
+        .as_str()
+        .is_some_and(|engine| engine.contains("postgres"))
+}
+
+/// Summarizes the captured `PostgreSQL` log files of a resource.
+async fn analyze_logs(ctx: &Ctx, resource: &Resource) -> Option<LogAnalysis> {
+    let mut analyzer = pglog::Analyzer::default();
+    let mut any = false;
+    for rel in resource.logs.iter().filter_map(|l| l.file.as_deref()) {
+        match tokio::fs::read(ctx.root.join(rel)).await {
+            Ok(bytes) => {
+                analyzer.add(&String::from_utf8_lossy(&bytes));
+                any = true;
+            }
+            Err(err) => ctx.issues.record(
+                format!("rds/{}/{} log analysis", resource.kind, resource.id),
+                &anyhow::Error::from(err),
+            ),
+        }
+    }
+    any.then(|| analyzer.finish())
 }
 
 fn in_scope(ctx: &Ctx, engine: Option<&str>, id: Option<&str>) -> bool {
