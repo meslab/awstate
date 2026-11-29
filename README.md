@@ -64,8 +64,9 @@ awstate --last 24h --fail-on warning --format json > run.json
 | `--format` | `text` | stdout run report: `text` or `json` |
 
 Credentials come from the standard AWS chain (`--profile`, `AWS_PROFILE`,
-SSO, environment, instance role). The run fails fast if they cannot be
-loaded; for SSO, run `aws sso login` first. CloudFront metrics, logs, and
+SSO, environment, instance role). The run fails fast, with exit code 3 and
+before creating the output directory, if they cannot be loaded; for SSO,
+run `aws sso login` first. CloudFront metrics, logs, and
 CloudTrail events are read from us-east-1 regardless of `--region`.
 
 Without `--profile`, `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`, and when run
@@ -81,13 +82,46 @@ pipes) are never prompted.
 `awstate show` prints compact views of an existing snapshot, without `jq`:
 
 ```sh
+awstate show findings awstate-20261120T101500Z
 awstate show metrics awstate-20261120T101500Z --service rds --sort p95
 awstate show events awstate-20261120T101500Z --service ecs --messages
+awstate show pglog awstate-20261120T101500Z
+awstate show waf awstate-20261120T101500Z
 ```
 
-`metrics` prints one line per metric (avg, max, p95, when the max occurred,
-datapoints; per-AZ series dropped). `events` groups events by source with
-counts and time ranges; `--messages` adds the distinct message templates.
+- `findings`: window, every finding most severe first, collection issues,
+  and the line number of each `summary.md` heading (for `sed -n`).
+  `--service` narrows findings and issues.
+- `metrics`: one line per metric (avg, max, p95, when the max occurred,
+  datapoints; per-AZ series dropped).
+- `events`: events grouped by source with counts and time ranges;
+  `--messages` adds the distinct message templates.
+- `pglog`: per RDS PostgreSQL instance, the busiest hour, `Connection reset
+  by peer` bursts by minute, and the top and rare masked messages with
+  their peak hour.
+- `waf`: per web ACL, default action, logging destination, each rule with
+  its blocked/allowed/counted totals, and the heaviest sampled client IPs,
+  countries, user agents, hosts, and requests per rule (by summed weight).
+
+### Profiles
+
+```sh
+awstate profiles                               # name and region, menu order
+awstate profiles --prefix awstate-collector-
+awstate profiles --check prod && echo configured
+```
+
+A `--profile` that is not in the shared files is rejected before any AWS
+call.
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success |
+| 1 | error (bad arguments, unknown profile, unwritable output, ...) |
+| 2 | `--fail-on` threshold reached |
+| 3 | AWS credentials could not be loaded (e.g. expired SSO session); log in and rerun |
 
 ## Output
 
