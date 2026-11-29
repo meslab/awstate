@@ -5,10 +5,13 @@ use awstate::cli::{Args, Command, OutputFormat};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     if let Some(Command::Show(show)) = &args.command {
         print!("{}", awstate::show::run(show)?);
         return Ok(());
+    }
+    if args.profile.is_none() {
+        args.profile = awstate::profiles::prompt_if_unset()?;
     }
 
     let level = match args.verbose {

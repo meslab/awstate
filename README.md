@@ -68,6 +68,14 @@ SSO, environment, instance role). The run fails fast if they cannot be
 loaded; for SSO, run `aws sso login` first. CloudFront metrics, logs, and
 CloudTrail events are read from us-east-1 regardless of `--region`.
 
+Without `--profile`, `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`, and when run
+from a terminal, awstate lists the profiles in `~/.aws/config` and
+`~/.aws/credentials` (or `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE`)
+in a menu: `awstate*` profiles first, then prod/production, stg/staging,
+controlplane/backplane/cp/bp, dev/qa, then the rest. Move with ↑/↓, pick
+with Enter; Esc or `q` keeps the default chain. Non-interactive runs (cron,
+pipes) are never prompted.
+
 ### Inspecting a snapshot
 
 `awstate show` prints compact views of an existing snapshot, without `jq`:

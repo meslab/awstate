@@ -19,6 +19,7 @@ mod logs;
 mod metrics;
 mod model;
 mod pglog;
+pub mod profiles;
 mod rds;
 mod report;
 pub mod show;
