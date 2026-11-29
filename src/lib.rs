@@ -42,6 +42,29 @@ pub use report::RunReport;
 /// and `CloudTrail` events.
 const GLOBAL_SERVICES_REGION: &str = "us-east-1";
 
+/// Attached to the error when AWS credentials cannot be loaded, so the
+/// binary can exit with its own status and a caller knows to log in and
+/// retry rather than treat the run as failed.
+#[derive(Debug)]
+pub struct CredentialsUnavailable {
+    pub profile: Option<String>,
+}
+
+impl std::fmt::Display for CredentialsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.profile {
+            Some(profile) => write!(
+                f,
+                "could not load AWS credentials for profile {profile}; if it uses SSO, run `aws sso login --profile {profile}`"
+            ),
+            None => write!(
+                f,
+                "could not load AWS credentials; pass --profile or set AWS_PROFILE, and for SSO run `aws sso login` first"
+            ),
+        }
+    }
+}
+
 /// What a finished run produced.
 pub struct Snapshot {
     /// Severity of the most severe finding, if any.
@@ -214,6 +237,13 @@ async fn collect_services(
 /// Loads AWS configuration and verifies that a region and working
 /// credentials are available.
 async fn load_aws_config(args: &Args) -> Result<(SdkConfig, String)> {
+    if let Some(profile) = &args.profile {
+        ensure!(
+            profiles::is_configured(profile)?,
+            "AWS profile {profile} is not configured in the shared config or credentials file; \
+             run `awstate profiles` to list them"
+        );
+    }
     let mut loader = aws_config::defaults(BehaviorVersion::latest());
     if let Some(region) = &args.region {
         loader = loader.region(Region::new(region.clone()));
@@ -233,12 +263,19 @@ async fn load_aws_config(args: &Args) -> Result<(SdkConfig, String)> {
 
     // Fail fast on unusable credentials (an expired SSO session, say);
     // otherwise every call would fail and yield an empty snapshot.
-    let Some(credentials) = config.credentials_provider() else {
-        bail!("no AWS credentials configured; pass --profile or set AWS_PROFILE");
+    let unavailable = || CredentialsUnavailable {
+        profile: args
+            .profile
+            .clone()
+            .or_else(|| std::env::var("AWS_PROFILE").ok().filter(|p| !p.is_empty())),
     };
-    credentials.provide_credentials().await.context(
-        "could not load AWS credentials; if you use SSO, run `aws sso login` for this profile",
-    )?;
+    let Some(credentials) = config.credentials_provider() else {
+        return Err(anyhow::Error::msg("no credentials provider").context(unavailable()));
+    };
+    credentials
+        .provide_credentials()
+        .await
+        .map_err(|err| anyhow::Error::new(err).context(unavailable()))?;
     Ok((config, region))
 }
 
@@ -363,6 +400,29 @@ mod tests {
         assert!(
             Args::try_parse_from(["awstate", "--last", "2h", "show", "events", "snap"]).is_err()
         );
+    }
+
+    #[test]
+    fn profiles_is_a_subcommand_with_prefix_or_check() {
+        let Some(cli::Command::Profiles(p)) =
+            args(&["profiles", "--prefix", "awstate-collector-"]).command
+        else {
+            panic!("expected the profiles command");
+        };
+        assert_eq!(p.prefix.as_deref(), Some("awstate-collector-"));
+        assert!(p.check.is_none());
+        assert!(
+            Args::try_parse_from(["awstate", "profiles", "--prefix", "a", "--check", "b"]).is_err()
+        );
+    }
+
+    #[test]
+    fn credential_failures_are_recognisable_through_context() {
+        let err = anyhow::Error::msg("token expired").context(CredentialsUnavailable {
+            profile: Some("prod".to_owned()),
+        });
+        assert!(err.downcast_ref::<CredentialsUnavailable>().is_some());
+        assert!(err.to_string().contains("aws sso login --profile prod"));
     }
 
     #[test]

@@ -130,9 +130,24 @@ pub enum Service {
 /// Commands other than collecting a snapshot.
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
-    /// Print a compact view of a snapshot: one line per metric, or events
-    /// grouped by source.
+    /// Print a compact view of a snapshot: findings, metrics, events,
+    /// PostgreSQL log analysis, or WAF rules and samples.
     Show(ShowArgs),
+    /// List the AWS profiles in the shared config and credentials files,
+    /// in the order the interactive menu uses.
+    Profiles(ProfilesArgs),
+}
+
+/// Arguments of the profiles command.
+#[derive(Debug, clap::Args)]
+pub struct ProfilesArgs {
+    /// Only profiles whose name starts with this, e.g. awstate-collector-.
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Print nothing; exit 0 when this profile is configured, 1 otherwise.
+    #[arg(long, conflicts_with = "prefix")]
+    pub check: Option<String>,
 }
 
 /// Arguments of the show command.
@@ -161,10 +176,19 @@ pub struct ShowArgs {
 /// A view of a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ShowKind {
+    /// Window, findings most severe first, collection issues, and the
+    /// line number of every summary.md heading.
+    Findings,
     /// One line per metric with avg, max, p95, and when the max occurred.
     Metrics,
     /// Events grouped by source with counts and time ranges.
     Events,
+    /// RDS PostgreSQL log analysis: busiest hour, connection reset bursts,
+    /// top and rare messages.
+    Pglog,
+    /// WAF web ACLs: rules with blocked/allowed/counted totals, and the
+    /// heaviest sampled IPs, countries, user agents, hosts, and requests.
+    Waf,
 }
 
 /// Which lines of S3 access logs to keep.

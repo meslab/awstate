@@ -1,14 +1,48 @@
+use std::process::ExitCode;
+
 use anyhow::Result;
 use clap::Parser;
 
+use awstate::CredentialsUnavailable;
 use awstate::cli::{Args, Command, OutputFormat};
 
+const EXIT_FINDINGS: u8 = 2;
+const EXIT_CREDENTIALS: u8 = 3;
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            if err.downcast_ref::<CredentialsUnavailable>().is_some() {
+                ExitCode::from(EXIT_CREDENTIALS)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+async fn run() -> Result<ExitCode> {
     let mut args = Args::parse();
-    if let Some(Command::Show(show)) = &args.command {
-        print!("{}", awstate::show::run(show)?);
-        return Ok(());
+    match &args.command {
+        Some(Command::Show(show)) => {
+            print!("{}", awstate::show::run(show)?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::Profiles(profiles)) => {
+            if let Some(name) = &profiles.check {
+                return Ok(if awstate::profiles::is_configured(name)? {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            print!("{}", awstate::profiles::list(profiles.prefix.as_deref())?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        None => {}
     }
     if args.profile.is_none() {
         args.profile = awstate::profiles::prompt_if_unset()?;
@@ -36,7 +70,7 @@ async fn main() -> Result<()> {
     if let (Some(threshold), Some(worst)) = (fail_on, snapshot.worst)
         && worst >= threshold
     {
-        std::process::exit(2);
+        return Ok(ExitCode::from(EXIT_FINDINGS));
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

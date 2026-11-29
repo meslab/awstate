@@ -560,7 +560,7 @@ fn extra_dimensions(m: &MetricHead, resource_id: &str) -> String {
         .join(", ")
 }
 
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

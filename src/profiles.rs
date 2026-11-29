@@ -70,6 +70,32 @@ pub fn discover() -> Result<Vec<Profile>> {
     Ok(profiles)
 }
 
+/// The `awstate profiles` listing: one `name  region` line per profile
+/// whose name starts with `prefix`, in [`listing_order`].
+///
+/// # Errors
+///
+/// Fails when a shared file exists but cannot be read.
+pub fn list(prefix: Option<&str>) -> Result<String> {
+    let profiles: Vec<Profile> = discover()?
+        .into_iter()
+        .filter(|p| prefix.is_none_or(|prefix| p.name.starts_with(prefix)))
+        .collect();
+    Ok(menu_rows(&profiles)
+        .into_iter()
+        .map(|row| row + "\n")
+        .collect())
+}
+
+/// Whether `name` is defined in the shared config or credentials file.
+///
+/// # Errors
+///
+/// Fails when a shared file exists but cannot be read.
+pub fn is_configured(name: &str) -> Result<bool> {
+    Ok(discover()?.iter().any(|p| p.name == name))
+}
+
 /// Environment tier a profile name points at, most important first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tier {
