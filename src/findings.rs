@@ -50,7 +50,7 @@ const RDS_TROUBLE_CATEGORIES: [&str; 4] = ["failover", "failure", "low storage",
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     pub severity: Severity,
-    pub service: String,
+    pub service: &'static str,
     /// The resource identifier, as in `manifest.json`.
     pub resource: String,
     /// Stable name of the check, for filtering and suppressing.
@@ -59,13 +59,13 @@ pub struct Finding {
 }
 
 /// Runs every check, returning findings most severe first.
-pub fn evaluate(services: &[(&str, ServiceReport)], issues: &[Issue]) -> Vec<Finding> {
+pub fn evaluate(services: &[(&'static str, ServiceReport)], issues: &[Issue]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, report) in services {
         let mut push = |severity, resource: &str, check, message: String| {
             out.push(Finding {
                 severity,
-                service: (*name).to_owned(),
+                service: name,
                 resource: resource.to_owned(),
                 check,
                 message,
@@ -98,7 +98,7 @@ pub fn evaluate(services: &[(&str, ServiceReport)], issues: &[Issue]) -> Vec<Fin
     if !issues.is_empty() {
         out.push(Finding {
             severity: Severity::Info,
-            service: String::new(),
+            service: "",
             resource: String::new(),
             check: "collection-incomplete",
             message: format!(
@@ -806,17 +806,17 @@ fn cloudfront(r: &Resource, push: &mut Push) {
 }
 
 /// An error-rate metric judged only over periods with real traffic.
-struct CdnRate {
+struct CdnRate<'a> {
     p95: f64,
     avg: f64,
     max: f64,
-    max_at: String,
+    max_at: &'a str,
     requests_at_max: Option<f64>,
     /// Highest rate among periods too quiet to count: rate, time, requests.
-    low_volume_peak: Option<(f64, String, f64)>,
+    low_volume_peak: Option<(f64, &'a str, f64)>,
 }
 
-impl CdnRate {
+impl CdnRate<'_> {
     fn volume_note(&self) -> String {
         self.requests_at_max
             .map_or_else(String::new, |n| format!(", {n:.0} requests"))
@@ -825,7 +825,7 @@ impl CdnRate {
 
 /// Per-period `(time, rate, requests)` for an error-rate metric, when the
 /// distribution's request series is available too.
-fn cdn_periods(r: &Resource, name: &str) -> Option<Vec<(String, f64, f64)>> {
+fn cdn_periods<'a>(r: &'a Resource, name: &str) -> Option<Vec<(&'a str, f64, f64)>> {
     let rates = r.series(name)?;
     let requests: BTreeMap<&str, f64> = r
         .series("Requests")?
@@ -839,7 +839,7 @@ fn cdn_periods(r: &Resource, name: &str) -> Option<Vec<(String, f64, f64)>> {
             .iter()
             .filter_map(|(t, v, _, _)| {
                 Some((
-                    t.clone(),
+                    t.as_str(),
                     (*v)?,
                     requests.get(t.as_str()).copied().unwrap_or(0.0),
                 ))
@@ -848,14 +848,14 @@ fn cdn_periods(r: &Resource, name: &str) -> Option<Vec<(String, f64, f64)>> {
     )
 }
 
-fn cdn_rate(r: &Resource, name: &str) -> Option<CdnRate> {
+fn cdn_rate<'a>(r: &'a Resource, name: &str) -> Option<CdnRate<'a>> {
     let Some(periods) = cdn_periods(r, name) else {
         let m = metric(r, name)?;
         return Some(CdnRate {
             p95: m.p95,
             avg: m.avg,
             max: m.max,
-            max_at: m.max_at.clone(),
+            max_at: m.max_at.as_str(),
             requests_at_max: None,
             low_volume_peak: None,
         });
@@ -863,10 +863,10 @@ fn cdn_rate(r: &Resource, name: &str) -> Option<CdnRate> {
     let (real, quiet): (Vec<_>, Vec<_>) = periods
         .into_iter()
         .partition(|(_, _, requests)| *requests >= CDN_MIN_REQUESTS);
-    let peak_of = |rows: &[(String, f64, f64)]| {
+    let peak_of = |rows: &[(&'a str, f64, f64)]| {
         rows.iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(t, rate, requests)| (*rate, t.clone(), *requests))
+            .map(|&(t, rate, requests)| (rate, t, requests))
     };
     let low_volume_peak = peak_of(&quiet).filter(|(rate, _, _)| *rate > 0.0);
     let Some((max, max_at, requests)) = peak_of(&real) else {
@@ -874,7 +874,7 @@ fn cdn_rate(r: &Resource, name: &str) -> Option<CdnRate> {
             p95: 0.0,
             avg: 0.0,
             max: 0.0,
-            max_at: String::new(),
+            max_at: "",
             requests_at_max: None,
             low_volume_peak,
         });

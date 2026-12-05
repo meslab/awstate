@@ -181,7 +181,7 @@ fn churn(asg_events: &[Event], ecs_events: &[Event], out: &mut Correlation) {
         }
         out.findings.push(Finding {
             severity: Severity::Info,
-            service: "asg".to_owned(),
+            service: "asg",
             resource: ep.group.to_owned(),
             check: "churn-replacement",
             message,
@@ -216,7 +216,7 @@ fn edge_origin_gap(cf: &[Resource], alb: &[Resource], out: &mut Vec<Finding>) {
         };
         out.push(Finding {
             severity: Severity::Info,
-            service: "cloudfront".to_owned(),
+            service: "cloudfront",
             resource: r.id.clone(),
             check: "edge-origin-gap",
             message: format!(
@@ -229,11 +229,11 @@ fn edge_origin_gap(cf: &[Resource], alb: &[Resource], out: &mut Vec<Finding>) {
     }
 }
 
-fn values(r: &Resource, name: &str) -> BTreeMap<String, f64> {
+fn values<'a>(r: &'a Resource, name: &str) -> BTreeMap<&'a str, f64> {
     r.series(name).map_or_else(BTreeMap::new, |s| {
         s.rows
             .iter()
-            .filter_map(|(time, value, _, _)| Some((time.clone(), (*value)?)))
+            .filter_map(|(time, value, _, _)| Some((time.as_str(), (*value)?)))
             .collect()
     })
 }
@@ -249,7 +249,7 @@ fn origin_tls(cf: &[Resource], alb: &[Resource], out: &mut Vec<Finding>) {
         for dist in cf {
             let requests = values(dist, "Requests");
             let rates = values(dist, "5xxErrorRate");
-            let matching: Vec<&String> = rates
+            let matching: Vec<&str> = rates
                 .iter()
                 .filter(|(time, rate)| {
                     **rate > 0.0
@@ -258,12 +258,12 @@ fn origin_tls(cf: &[Resource], alb: &[Resource], out: &mut Vec<Finding>) {
                         && elb_5xx.get(*time).is_none_or(|n| *n <= 0.0)
                         && target_5xx.get(*time).is_none_or(|n| *n <= 0.0)
                 })
-                .map(|(time, _)| time)
+                .map(|(time, _)| *time)
                 .collect();
             if let Some(first) = matching.first() {
                 out.push(Finding {
                     severity: Severity::Warning,
-                    service: "cloudfront".to_owned(),
+                    service: "cloudfront",
                     resource: dist.id.clone(),
                     check: "cf-origin-tls",
                     message: format!(
@@ -318,7 +318,7 @@ fn resets_near_task_stops(rds: &[Resource], ecs_events: &[Event], out: &mut Vec<
         if explained > 0 {
             out.push(Finding {
                 severity: Severity::Info,
-                service: "rds".to_owned(),
+                service: "rds",
                 resource: r.id.clone(),
                 check: "connection-resets-task-stop",
                 message: format!(

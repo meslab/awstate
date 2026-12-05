@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::collect::{collect_one, write_file};
 use crate::model::{
-    Ctx, Event, LogCapture, LogSource, MetricSource, Resource, ServiceReport, Spec, iso,
+    Ctx, Event, LogCapture, LogSource, MetricSource, Resource, ServiceReport, Spec, iso_aws,
     iso_millis, sanitize,
 };
 use crate::pglog::{self, LogAnalysis};
@@ -28,10 +28,7 @@ pub async fn collect(ctx: &Ctx, client: &Client) -> ServiceReport {
         if !ctx.events {
             return Vec::new();
         }
-        events(ctx, client).await.unwrap_or_else(|err| {
-            ctx.issues.record("rds events", &err);
-            Vec::new()
-        })
+        events(ctx, client).await
     });
     ServiceReport { resources, events }
 }
@@ -199,7 +196,7 @@ fn instance_spec(i: &DbInstance) -> Spec {
         "maintenance_window": i.preferred_maintenance_window(),
         "backup_window": i.preferred_backup_window(),
         "auto_minor_version_upgrade": i.auto_minor_version_upgrade(),
-        "created": i.instance_create_time().map(iso),
+        "created": i.instance_create_time().map(iso_aws),
     });
 
     Spec {
@@ -251,7 +248,7 @@ fn cluster_spec(c: &DbCluster) -> Spec {
         "backup_retention_days": c.backup_retention_period(),
         "maintenance_window": c.preferred_maintenance_window(),
         "backup_window": c.preferred_backup_window(),
-        "created": c.cluster_create_time().map(iso),
+        "created": c.cluster_create_time().map(iso_aws),
     });
 
     Spec {
@@ -273,7 +270,7 @@ fn cluster_spec(c: &DbCluster) -> Spec {
     }
 }
 
-async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
+async fn events(ctx: &Ctx, client: &Client) -> Vec<Event> {
     let mut pages = client
         .describe_events()
         .start_time(ctx.window.aws_start())
@@ -282,13 +279,19 @@ async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
         .send();
     let mut out = Vec::new();
     while let Some(page) = pages.next().await {
-        let page = page.context("describing RDS events")?;
+        let page = match page.context("describing RDS events") {
+            Ok(page) => page,
+            Err(err) => {
+                ctx.issues.record("rds events", &err);
+                break;
+            }
+        };
         for e in page.events() {
-            if !e.source_identifier().is_none_or(|id| ctx.wanted(id)) {
+            if e.source_identifier().is_some_and(|id| !ctx.wanted(id)) {
                 continue;
             }
             out.push(Event {
-                time: e.date().map(iso),
+                time: e.date().map(iso_aws),
                 source_type: e.source_type().map(|t| t.as_str().to_owned()),
                 source: e.source_identifier().map(str::to_owned),
                 categories: e.event_categories().to_vec(),
@@ -297,7 +300,7 @@ async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
         }
     }
     out.sort_by(|a, b| a.time.cmp(&b.time));
-    Ok(out)
+    out
 }
 
 /// Downloads log files written during the window through the RDS API,
@@ -342,9 +345,17 @@ async fn download_log_files(
             continue;
         }
 
-        let (text, truncated) = download_log_file(client, instance, &name, budget)
+        let downloaded = download_log_file(client, instance, &name, budget)
             .await
-            .with_context(|| format!("downloading log file {name} of {instance}"))?;
+            .with_context(|| format!("downloading log file {name} of {instance}"));
+        let (text, truncated) = match downloaded {
+            Ok(downloaded) => downloaded,
+            Err(err) => {
+                ctx.issues
+                    .record(format!("rds/instance/{instance} log file {name}"), &err);
+                continue;
+            }
+        };
         budget = budget.saturating_sub(text.len());
 
         let file = if text.is_empty() {
@@ -399,5 +410,97 @@ async fn download_log_file(
             Some(next) if pending && next != marker => next.clone_into(&mut marker),
             _ => return Ok((text, false)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_sdk_rds::operation::describe_db_log_files::DescribeDbLogFilesOutput;
+    use aws_sdk_rds::operation::describe_events::{DescribeEventsError, DescribeEventsOutput};
+    use aws_sdk_rds::operation::download_db_log_file_portion::{
+        DownloadDBLogFilePortionError, DownloadDbLogFilePortionOutput,
+    };
+    use aws_sdk_rds::types::{DescribeDbLogFilesDetails, Event as RdsEvent};
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+
+    use super::*;
+    use crate::testing;
+
+    #[tokio::test]
+    async fn events_keep_the_pages_received_before_a_failure() {
+        let first_page = mock!(Client::describe_events)
+            .match_requests(|r| r.marker().is_none())
+            .then_output(|| {
+                DescribeEventsOutput::builder()
+                    .events(
+                        RdsEvent::builder()
+                            .source_identifier("db-1")
+                            .message("failover started")
+                            .build(),
+                    )
+                    .marker("page-2")
+                    .build()
+            });
+        let second_page = mock!(Client::describe_events)
+            .match_requests(|r| r.marker() == Some("page-2"))
+            .then_error(|| DescribeEventsError::unhandled("throttled"));
+        let client = mock_client!(aws_sdk_rds, RuleMode::MatchAny, [&first_page, &second_page]);
+        let ctx = testing::ctx();
+
+        let events = events(&ctx, &client).await;
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message.as_deref(), Some("failover started"));
+        let issues = testing::scope_messages(&ctx);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].starts_with("rds events:"));
+        let _ = std::fs::remove_dir_all(&ctx.root);
+    }
+
+    #[tokio::test]
+    async fn failed_log_file_is_recorded_and_the_others_are_kept() {
+        let listing = mock!(Client::describe_db_log_files).then_output(|| {
+            DescribeDbLogFilesOutput::builder()
+                .describe_db_log_files(
+                    DescribeDbLogFilesDetails::builder()
+                        .log_file_name("broken.log")
+                        .last_written(2_000)
+                        .build(),
+                )
+                .describe_db_log_files(
+                    DescribeDbLogFilesDetails::builder()
+                        .log_file_name("good.log")
+                        .last_written(1_000)
+                        .build(),
+                )
+                .build()
+        });
+        let broken = mock!(Client::download_db_log_file_portion)
+            .match_requests(|r| r.log_file_name() == Some("broken.log"))
+            .then_error(|| DownloadDBLogFilePortionError::unhandled("access denied"));
+        let good = mock!(Client::download_db_log_file_portion)
+            .match_requests(|r| r.log_file_name() == Some("good.log"))
+            .then_output(|| {
+                DownloadDbLogFilePortionOutput::builder()
+                    .log_file_data("2026-11-01 ERROR  boom\n")
+                    .additional_data_pending(false)
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_rds, RuleMode::MatchAny, [&listing, &broken, &good]);
+        let ctx = testing::ctx();
+
+        let captures = download_log_files(&ctx, &client, "db-1", "rds/instance/db-1")
+            .await
+            .unwrap();
+
+        assert_eq!(captures.len(), 1);
+        assert_eq!(
+            captures[0].file.as_deref(),
+            Some("rds/instance/db-1/logs/good.log")
+        );
+        let issues = testing::scope_messages(&ctx);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].contains("broken.log"));
+        let _ = std::fs::remove_dir_all(&ctx.root);
     }
 }

@@ -9,7 +9,7 @@ use aws_sdk_autoscaling::types::AutoScalingGroup;
 use serde_json::json;
 
 use crate::collect::collect_all;
-use crate::model::{Ctx, Event, MetricSource, ServiceReport, Spec, iso};
+use crate::model::{Ctx, Event, MetricSource, ServiceReport, Spec, iso_aws};
 
 const SERVICE: &str = "asg";
 const DIMENSION: &str = "AutoScalingGroupName";
@@ -120,7 +120,7 @@ fn group_spec(g: &AutoScalingGroup) -> Spec {
         "termination_policies": g.termination_policies(),
         "capacity_rebalance": g.capacity_rebalance(),
         "group_metrics_enabled": !g.enabled_metrics().is_empty(),
-        "created": g.created_time().map(iso),
+        "created": g.created_time().map(iso_aws),
     });
 
     let mut notes = vec![
@@ -172,7 +172,7 @@ async fn activities(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
                 .collect::<Vec<_>>()
                 .join(" | ");
             out.push(Event {
-                time: Some(iso(started)),
+                time: Some(iso_aws(started)),
                 source_type: Some("auto-scaling-group".to_owned()),
                 source: Some(group.to_owned()),
                 categories: a

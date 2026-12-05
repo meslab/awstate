@@ -34,7 +34,7 @@ futures = "0.3.34"
 humantime = "2.4.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "sync"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
@@ -46,3 +46,11 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+[dev-dependencies]
+aws-sdk-cloudwatch = { version = "1.143.0", features = ["test-util"] }
+aws-sdk-cloudwatchlogs = { version = "1.165.0", features = ["test-util"] }
+aws-sdk-ecr = { version = "1.141.0", features = ["test-util"] }
+aws-sdk-rds = { version = "1.162.0", features = ["test-util"] }
+aws-sdk-s3 = { version = "1.160.0", features = ["test-util"] }
+aws-smithy-mocks = "0.3.0"

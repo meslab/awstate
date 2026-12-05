@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::collect::collect_all;
 use crate::ecr::{ImageChecker, ImageStatus};
-use crate::model::{Ctx, Event, LogSource, MetricSource, ServiceReport, Spec, iso};
+use crate::model::{Ctx, Event, LogSource, MetricSource, ServiceReport, Spec, iso_aws};
 
 const SERVICE: &str = "ecs";
 const NAMESPACES: [&str; 2] = ["AWS/ECS", "ECS/ContainerInsights"];
@@ -22,54 +22,22 @@ const DESCRIBE_BATCH: usize = 100;
 const DESCRIBE_SERVICES_BATCH: usize = 10;
 
 /// Collects inventory, metrics, logs, and events for ECS.
-pub async fn collect(ctx: &Ctx, client: &Client, images: &ImageChecker) -> ServiceReport {
+pub async fn collect(ctx: &Ctx, client: &Client, images: &ImageChecker<'_>) -> ServiceReport {
     let clusters = list_clusters(client).await.unwrap_or_else(|err| {
         ctx.issues.record("ecs clusters inventory", &err);
         Vec::new()
     });
 
+    let inventories: Vec<(Vec<Spec>, Vec<Event>)> = stream::iter(&clusters)
+        .map(|cluster| cluster_inventory(ctx, client, images, cluster))
+        .buffer_unordered(ctx.concurrency)
+        .collect()
+        .await;
     let mut specs = Vec::new();
     let mut events = Vec::new();
-    for cluster in &clusters {
-        let Some(name) = cluster.cluster_name() else {
-            continue;
-        };
-        if ctx.wanted(name) {
-            specs.push(cluster_spec(cluster, name));
-        }
-
-        match list_services(client, name).await {
-            Ok(services) => {
-                let wanted: Vec<&Service> = services
-                    .iter()
-                    .filter(|s| {
-                        s.service_name()
-                            .is_some_and(|svc| ctx.wanted(&format!("{name}/{svc}")))
-                    })
-                    .collect();
-                if ctx.events {
-                    events.extend(wanted.iter().flat_map(|s| service_events(ctx, name, s)));
-                }
-                let service_specs: Vec<Spec> = stream::iter(wanted)
-                    .map(|service| service_spec(ctx, client, images, name, service))
-                    .buffer_unordered(ctx.concurrency)
-                    .collect()
-                    .await;
-                specs.extend(service_specs);
-            }
-            Err(err) => ctx
-                .issues
-                .record(format!("ecs/cluster/{name} services inventory"), &err),
-        }
-
-        if ctx.events {
-            match stopped_tasks(ctx, client, name).await {
-                Ok(stopped) => events.extend(stopped),
-                Err(err) => ctx
-                    .issues
-                    .record(format!("ecs/cluster/{name} stopped tasks"), &err),
-            }
-        }
+    for (cluster_specs, cluster_events) in inventories {
+        specs.extend(cluster_specs);
+        events.extend(cluster_events);
     }
 
     events.sort_by(|a, b| a.time.cmp(&b.time));
@@ -77,6 +45,56 @@ pub async fn collect(ctx: &Ctx, client: &Client, images: &ImageChecker) -> Servi
         resources: collect_all(ctx, specs).await,
         events,
     }
+}
+
+async fn cluster_inventory(
+    ctx: &Ctx,
+    client: &Client,
+    images: &ImageChecker<'_>,
+    cluster: &Cluster,
+) -> (Vec<Spec>, Vec<Event>) {
+    let mut specs = Vec::new();
+    let mut events = Vec::new();
+    let Some(name) = cluster.cluster_name() else {
+        return (specs, events);
+    };
+    if ctx.wanted(name) {
+        specs.push(cluster_spec(cluster, name));
+    }
+
+    match list_services(client, name).await {
+        Ok(services) => {
+            let wanted: Vec<&Service> = services
+                .iter()
+                .filter(|s| {
+                    s.service_name()
+                        .is_some_and(|svc| ctx.wanted(&format!("{name}/{svc}")))
+                })
+                .collect();
+            if ctx.events {
+                events.extend(wanted.iter().flat_map(|s| service_events(ctx, name, s)));
+            }
+            let service_specs: Vec<Spec> = stream::iter(wanted)
+                .map(|service| service_spec(ctx, client, images, name, service))
+                .buffer_unordered(ctx.concurrency)
+                .collect()
+                .await;
+            specs.extend(service_specs);
+        }
+        Err(err) => ctx
+            .issues
+            .record(format!("ecs/cluster/{name} services inventory"), &err),
+    }
+
+    if ctx.events {
+        match stopped_tasks(ctx, client, name).await {
+            Ok(stopped) => events.extend(stopped),
+            Err(err) => ctx
+                .issues
+                .record(format!("ecs/cluster/{name} stopped tasks"), &err),
+        }
+    }
+    (specs, events)
 }
 
 async fn list_clusters(client: &Client) -> Result<Vec<Cluster>> {
@@ -180,7 +198,7 @@ fn cluster_spec(c: &Cluster, name: &str) -> Spec {
 async fn service_spec(
     ctx: &Ctx,
     client: &Client,
-    images: &ImageChecker,
+    images: &ImageChecker<'_>,
     cluster: &str,
     s: &Service,
 ) -> Spec {
@@ -217,8 +235,8 @@ async fn service_spec(
                 "running": d.running_count(),
                 "pending": d.pending_count(),
                 "failed_tasks": d.failed_tasks(),
-                "created": d.created_at().map(iso),
-                "updated": d.updated_at().map(iso),
+                "created": d.created_at().map(iso_aws),
+                "updated": d.updated_at().map(iso_aws),
             })
         })
         .collect();
@@ -275,7 +293,7 @@ async fn service_spec(
         "deployment_config": deployment_config,
         "load_balancers": load_balancers,
         "health_check_grace_period_s": s.health_check_grace_period_seconds(),
-        "created": s.created_at().map(iso),
+        "created": s.created_at().map(iso_aws),
     });
 
     Spec {
@@ -294,7 +312,7 @@ async fn service_spec(
 /// service could not pull when it next starts a task.
 async fn check_images(
     ctx: &Ctx,
-    images: &ImageChecker,
+    images: &ImageChecker<'_>,
     containers: &mut [Value],
     notes: &mut Vec<String>,
 ) {
@@ -384,7 +402,7 @@ fn service_events(ctx: &Ctx, cluster: &str, s: &Service) -> Vec<Event> {
         .iter()
         .filter(|e| e.created_at().is_some_and(|t| *t >= start && *t <= end))
         .map(|e| Event {
-            time: e.created_at().map(iso),
+            time: e.created_at().map(iso_aws),
             source_type: Some("ecs-service".to_owned()),
             source: Some(source.clone()),
             categories: Vec::new(),
@@ -430,7 +448,7 @@ async fn stopped_tasks(ctx: &Ctx, client: &Client, cluster: &str) -> Result<Vec<
                 continue;
             }
             out.push(Event {
-                time: Some(iso(stopped)),
+                time: Some(iso_aws(stopped)),
                 source_type: Some("ecs-task-stopped".to_owned()),
                 source: Some(source),
                 categories: task

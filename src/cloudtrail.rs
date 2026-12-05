@@ -13,7 +13,7 @@ use aws_sdk_cloudtrail::Client;
 use aws_sdk_cloudtrail::types::{LookupAttribute, LookupAttributeKey};
 use serde_json::Value;
 
-use crate::model::{Ctx, Event, iso};
+use crate::model::{Ctx, Event, iso_aws};
 
 /// Pages of 50 events read per service before giving up on older ones.
 const MAX_PAGES: usize = 60;
@@ -73,7 +73,7 @@ pub async fn changes(
                 categories.push(format!("error:{code}"));
             }
             out.push(Event {
-                time: e.event_time().map(iso),
+                time: e.event_time().map(iso_aws),
                 source_type: Some(source_type.to_owned()),
                 source: Some(owner.resource.clone()),
                 categories,

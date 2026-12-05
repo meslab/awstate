@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::access_logs::{AccessLogSource, days};
 use crate::cloudtrail::{self, Owner};
 use crate::collect::collect_all;
-use crate::model::{Ctx, MetricSource, ServiceReport, Spec, iso};
+use crate::model::{Ctx, MetricSource, ServiceReport, Spec, iso_aws};
 
 const SERVICE: &str = "alb";
 const NAMESPACE: &str = "AWS/ApplicationELB";
@@ -164,7 +164,7 @@ async fn describe(ctx: &Ctx, client: &Client, lb: &LoadBalancer) -> (Spec, Vec<O
             .iter()
             .map(|(g, health)| target_group_details(g, health))
             .collect::<Vec<_>>(),
-        "created": lb.created_time().map(iso),
+        "created": lb.created_time().map(iso_aws),
     });
 
     let metric_source_value = arn_parts.as_ref().map_or(name, |p| p.resource_id);

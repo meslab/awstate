@@ -10,7 +10,7 @@ use aws_sdk_elasticache::types::{
 use serde_json::{Value, json};
 
 use crate::collect::collect_all;
-use crate::model::{Ctx, Event, LogSource, MetricSource, ServiceReport, Spec, iso};
+use crate::model::{Ctx, Event, LogSource, MetricSource, ServiceReport, Spec, iso_aws};
 
 const SERVICE: &str = "elasticache";
 const NAMESPACE: &str = "AWS/ElastiCache";
@@ -168,7 +168,7 @@ fn cache_cluster_spec(c: &CacheCluster) -> Spec {
         "transit_encryption": c.transit_encryption_enabled(),
         "at_rest_encryption": c.at_rest_encryption_enabled(),
         "log_delivery": log_delivery,
-        "created": c.cache_cluster_create_time().map(iso),
+        "created": c.cache_cluster_create_time().map(iso_aws),
     });
 
     Spec {
@@ -229,7 +229,7 @@ fn replication_group_spec(g: &ReplicationGroup) -> Spec {
         "transit_encryption": g.transit_encryption_enabled(),
         "at_rest_encryption": g.at_rest_encryption_enabled(),
         "log_delivery": log_delivery,
-        "created": g.replication_group_create_time().map(iso),
+        "created": g.replication_group_create_time().map(iso_aws),
     });
 
     Spec {
@@ -258,7 +258,7 @@ fn serverless_spec(c: &ServerlessCache) -> Spec {
             "ecpu_per_second_min": l.ecpu_per_second().and_then(EcpuPerSecond::minimum),
         })),
         "snapshot_retention_days": c.snapshot_retention_limit(),
-        "created": c.create_time().map(iso),
+        "created": c.create_time().map(iso_aws),
     });
 
     Spec {
@@ -293,7 +293,7 @@ async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
                 continue;
             }
             out.push(Event {
-                time: e.date().map(iso),
+                time: e.date().map(iso_aws),
                 source_type: e.source_type().map(|t| t.as_str().to_owned()),
                 source: e.source_identifier().map(str::to_owned),
                 categories: Vec::new(),

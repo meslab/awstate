@@ -11,7 +11,7 @@ const EXIT_CREDENTIALS: u8 = 3;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    match Box::pin(run()).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("Error: {err:?}");
@@ -62,7 +62,7 @@ async fn run() -> Result<ExitCode> {
         .init();
 
     let (fail_on, format) = (args.fail_on, args.format);
-    let snapshot = awstate::run(args).await?;
+    let snapshot = Box::pin(awstate::run(args)).await?;
     match format {
         OutputFormat::Text => print!("{}", snapshot.report.to_text()),
         OutputFormat::Json => println!("{}", snapshot.report.to_json()?),
