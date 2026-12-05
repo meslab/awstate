@@ -1,14 +1,16 @@
 //! Shared data model: the collection context and everything that ends up in
 //! the output directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use aws_sdk_cloudwatch::primitives::DateTime as AwsDateTime;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::access_logs::{AccessLogReader, AccessLogSource};
 use crate::cli::AccessLogLines;
@@ -32,12 +34,12 @@ impl Window {
 }
 
 /// Formats an AWS timestamp as RFC 3339 (second precision, UTC).
-pub fn iso(ts: &AwsDateTime) -> String {
+pub fn iso_aws(ts: &AwsDateTime) -> String {
     DateTime::<Utc>::from_timestamp(ts.secs(), ts.subsec_nanos())
-        .map_or_else(|| ts.secs().to_string(), iso_chrono)
+        .map_or_else(|| ts.secs().to_string(), iso_utc)
 }
 
-pub fn iso_chrono(ts: DateTime<Utc>) -> String {
+pub fn iso_utc(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
@@ -66,7 +68,11 @@ pub struct Ctx {
     pub max_log_file_bytes: usize,
     pub max_access_log_bytes: u64,
     pub access_log_lines: AccessLogLines,
+    pub max_access_log_lines: usize,
     pub concurrency: usize,
+    /// Bounds how many resources are being collected at once, across all
+    /// services, so the per-service fan-outs do not multiply.
+    pub resource_permits: Semaphore,
     pub filter: Vec<String>,
     pub metrics: bool,
     pub logs_enabled: bool,
@@ -95,6 +101,16 @@ impl Ctx {
             &self.logs
         }
     }
+}
+
+/// The cell that memoizes one key's lookup. Callers clone the `Arc` out and
+/// drop the map lock before awaiting, so lookups for different keys overlap.
+pub fn shared_cell<K: Eq + Hash, T>(
+    map: &Mutex<HashMap<K, Arc<OnceCell<T>>>>,
+    key: K,
+) -> Arc<OnceCell<T>> {
+    let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(map.entry(key).or_default())
 }
 
 /// Non-fatal problems hit during collection. A missing permission on one
@@ -369,6 +385,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_cell_returns_the_same_cell_for_a_key() {
+        let map: Mutex<HashMap<&str, Arc<OnceCell<u8>>>> = Mutex::default();
+        let first = shared_cell(&map, "a");
+        let second = shared_cell(&map, "a");
+        let other = shared_cell(&map, "b");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
     fn sanitize_flattens_log_group_paths() {
         assert_eq!(
             sanitize("/aws/rds/instance/db-1/error"),
@@ -384,7 +410,7 @@ mod tests {
 
     #[test]
     fn iso_formats_utc_seconds() {
-        assert_eq!(iso(&AwsDateTime::from_secs(0)), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_aws(&AwsDateTime::from_secs(0)), "1970-01-01T00:00:00Z");
         assert_eq!(iso_millis(1_500), "1970-01-01T00:00:01.500Z");
     }
 }

@@ -63,10 +63,13 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     pub metric_period: Option<i32>,
 
-    /// Maximum events to pull per CloudWatch log group (earliest first), and
-    /// lines to keep per S3 access log (latest first).
+    /// Maximum events to pull per CloudWatch log group (earliest first).
     #[arg(long, default_value_t = 5000)]
     pub max_log_events: usize,
+
+    /// Maximum lines to keep per S3 access log set (newest files first).
+    #[arg(long, default_value_t = 5000)]
+    pub max_access_log_lines: usize,
 
     /// CloudWatch Logs filter pattern applied to every log group,
     /// e.g. ?ERROR ?FATAL ?deadlock.

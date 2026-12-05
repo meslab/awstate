@@ -23,11 +23,14 @@ pub mod profiles;
 mod rds;
 mod report;
 pub mod show;
+#[cfg(test)]
+mod testing;
 mod waf;
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
+use std::future::Future;
 use std::time::Duration;
 
 use aws_config::retry::RetryConfig;
@@ -35,6 +38,7 @@ use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::provider::ProvideCredentials;
 use chrono::Utc;
+use tokio::sync::Semaphore;
 
 use access_logs::AccessLogReader;
 use cli::{Args, DataKind, Service, Severity};
@@ -114,7 +118,9 @@ pub async fn run(args: Args) -> Result<Snapshot> {
         max_log_file_bytes: args.max_log_file_bytes,
         max_access_log_bytes: args.max_access_log_bytes,
         access_log_lines: args.access_log_lines,
+        max_access_log_lines: args.max_access_log_lines,
         concurrency: usize::from(args.concurrency),
+        resource_permits: Semaphore::new(usize::from(args.concurrency)),
         filter: args.filter.clone(),
         metrics: !args.skip.contains(&DataKind::Metrics),
         logs_enabled: !args.skip.contains(&DataKind::Logs),
@@ -122,7 +128,7 @@ pub async fn run(args: Args) -> Result<Snapshot> {
         issues: Issues::default(),
     };
 
-    let services = collect_services(&ctx, &args, &config, &us_east_1, &region).await;
+    let services = Box::pin(collect_services(&ctx, &args, &config, &us_east_1, &region)).await;
 
     let findings = findings::evaluate(&services, &ctx.issues.snapshot());
     report::write(&ctx, &region, &services, &findings).await?;
@@ -142,26 +148,7 @@ async fn collect_services(
     us_east_1: &SdkConfig,
     region: &str,
 ) -> Vec<(&'static str, ServiceReport)> {
-    let want_rds = args.services.contains(&Service::Rds);
-    let want_elasticache = args.services.contains(&Service::Elasticache);
-    let rds_client = aws_sdk_rds::Client::new(config);
-    let elasticache_client = aws_sdk_elasticache::Client::new(config);
-
-    let want_asg = args.services.contains(&Service::Asg);
-    let want_ecs = args.services.contains(&Service::Ecs);
-    let asg_client = aws_sdk_autoscaling::Client::new(config);
-    let ecs_client = aws_sdk_ecs::Client::new(config);
-    let registry_client = aws_sdk_ecr::Client::new(config);
-
-    let want_alb = args.services.contains(&Service::Alb);
-    let want_cloudfront = args.services.contains(&Service::Cloudfront);
-    let want_waf = args.services.contains(&Service::Waf);
-    let waf_client = aws_sdk_wafv2::Client::new(us_east_1);
-    let alb_client = aws_sdk_elasticloadbalancingv2::Client::new(config);
-    let cloudfront_client = aws_sdk_cloudfront::Client::new(us_east_1);
-    let trail_client = aws_sdk_cloudtrail::Client::new(config);
-    let trail_us_east_1_client = aws_sdk_cloudtrail::Client::new(us_east_1);
-
+    let wants = |service| args.services.contains(&service);
     let (
         rds_report,
         elasticache_report,
@@ -171,56 +158,38 @@ async fn collect_services(
         cloudfront_report,
         waf_report,
     ) = tokio::join!(
-        async {
-            if want_rds {
-                Some(rds::collect(ctx, &rds_client).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_elasticache {
-                Some(elasticache::collect(ctx, &elasticache_client).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_asg {
-                Some(asg::collect(ctx, &asg_client).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_ecs {
-                let images = ecr::ImageChecker::new(registry_client, region);
-                Some(ecs::collect(ctx, &ecs_client, &images).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_alb {
-                Some(alb::collect(ctx, &alb_client, &trail_client).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_cloudfront {
-                Some(cloudfront::collect(ctx, &cloudfront_client, &trail_us_east_1_client).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_waf {
-                Some(waf::collect(ctx, &waf_client).await)
-            } else {
-                None
-            }
-        }
+        when(wants(Service::Rds), async {
+            rds::collect(ctx, &aws_sdk_rds::Client::new(config)).await
+        }),
+        when(wants(Service::Elasticache), async {
+            elasticache::collect(ctx, &aws_sdk_elasticache::Client::new(config)).await
+        }),
+        when(wants(Service::Asg), async {
+            asg::collect(ctx, &aws_sdk_autoscaling::Client::new(config)).await
+        }),
+        when(wants(Service::Ecs), async {
+            let images = ecr::ImageChecker::new(aws_sdk_ecr::Client::new(config), region);
+            ecs::collect(ctx, &aws_sdk_ecs::Client::new(config), &images).await
+        }),
+        when(wants(Service::Alb), async {
+            alb::collect(
+                ctx,
+                &aws_sdk_elasticloadbalancingv2::Client::new(config),
+                &aws_sdk_cloudtrail::Client::new(config),
+            )
+            .await
+        }),
+        when(wants(Service::Cloudfront), async {
+            cloudfront::collect(
+                ctx,
+                &aws_sdk_cloudfront::Client::new(us_east_1),
+                &aws_sdk_cloudtrail::Client::new(us_east_1),
+            )
+            .await
+        }),
+        when(wants(Service::Waf), async {
+            waf::collect(ctx, &aws_sdk_wafv2::Client::new(us_east_1)).await
+        }),
     );
 
     [
@@ -235,6 +204,14 @@ async fn collect_services(
     .into_iter()
     .filter_map(|(name, report)| Some((name, report?)))
     .collect()
+}
+
+async fn when<T>(enabled: bool, collection: impl Future<Output = T>) -> Option<T> {
+    if enabled {
+        Some(collection.await)
+    } else {
+        None
+    }
 }
 
 /// Loads AWS configuration and verifies that a region and working

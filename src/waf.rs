@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::collect::{collect_one, write_json};
 use crate::model::{
-    Ctx, LogCapture, LogSource, MetricSource, Resource, ServiceReport, Spec, Window, iso_chrono,
+    Ctx, LogCapture, LogSource, MetricSource, Resource, ServiceReport, Spec, Window, iso_utc,
 };
 
 const SERVICE: &str = "waf";
@@ -136,7 +136,7 @@ async fn acl_spec(
         .send()
         .await
     {
-        Ok(out) => out.web_acl.clone(),
+        Ok(out) => out.web_acl,
         Err(err) => {
             ctx.issues.record(
                 format!("{scope} config"),
@@ -372,14 +372,14 @@ async fn sample(
     }
     resource.notes.push(format!(
         "sampled requests cover {} to {} only (WAF keeps three hours)",
-        iso_chrono(from),
-        iso_chrono(to)
+        iso_utc(from),
+        iso_utc(to)
     ));
     if rules.is_empty() {
         return;
     }
     let rel = format!("{rel_dir}/sampled-requests.json");
-    let body = json!({"from": iso_chrono(from), "to": iso_chrono(to), "rules": rules});
+    let body = json!({"from": iso_utc(from), "to": iso_utc(to), "rules": rules});
     let bytes = body.to_string().len();
     match write_json(ctx, &rel, &body).await {
         Ok(()) => resource.logs.push(LogCapture {

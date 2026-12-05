@@ -8,16 +8,18 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use aws_config::{Region, SdkConfig};
 use aws_sdk_s3::types::BucketLocationConstraint;
 use chrono::{DateTime, NaiveDate, Utc};
 use futures::{StreamExt, stream};
+use tokio::sync::OnceCell;
 
 use crate::cli::AccessLogLines;
 use crate::logs::write_log;
-use crate::model::{Ctx, LogCapture};
+use crate::model::{Ctx, LogCapture, shared_cell};
 
 /// Where one resource's access logs live and how to read them.
 pub struct AccessLogSource {
@@ -39,7 +41,7 @@ pub struct AccessLogReader {
     config: SdkConfig,
     /// `GetBucketLocation` answers for any bucket from us-east-1.
     locator: aws_sdk_s3::Client,
-    clients: futures::lock::Mutex<HashMap<String, aws_sdk_s3::Client>>,
+    clients: Mutex<HashMap<String, Arc<OnceCell<aws_sdk_s3::Client>>>>,
 }
 
 impl AccessLogReader {
@@ -47,7 +49,7 @@ impl AccessLogReader {
         Self {
             config: config.clone(),
             locator: aws_sdk_s3::Client::new(us_east_1),
-            clients: futures::lock::Mutex::default(),
+            clients: Mutex::default(),
         }
     }
 
@@ -94,7 +96,7 @@ impl AccessLogReader {
                 if errors_only && !(source.is_error)(line) {
                     continue;
                 }
-                if lines >= ctx.max_log_events {
+                if lines >= ctx.max_access_log_lines {
                     line_limit_hit = true;
                     break;
                 }
@@ -138,10 +140,13 @@ impl AccessLogReader {
     }
 
     async fn client_for(&self, bucket: &str) -> aws_sdk_s3::Client {
-        let mut clients = self.clients.lock().await;
-        if let Some(client) = clients.get(bucket) {
-            return client.clone();
-        }
+        let cell = shared_cell(&self.clients, bucket.to_owned());
+        cell.get_or_init(|| self.regional_client(bucket))
+            .await
+            .clone()
+    }
+
+    async fn regional_client(&self, bucket: &str) -> aws_sdk_s3::Client {
         let mut config = aws_sdk_s3::config::Builder::from(&self.config);
         // Without the lookup (no permission, say) the home region is tried;
         // a wrong guess then fails the listing with a redirect error.
@@ -154,9 +159,7 @@ impl AccessLogReader {
         {
             config = config.region(Region::new(bucket_region(location.location_constraint())));
         }
-        let client = aws_sdk_s3::Client::from_conf(config.build());
-        clients.insert(bucket.to_owned(), client.clone());
-        client
+        aws_sdk_s3::Client::from_conf(config.build())
     }
 }
 
@@ -261,6 +264,67 @@ mod tests {
         assert_eq!(newest_within_budget(&objects, 100), ["c", "b"]);
         assert_eq!(newest_within_budget(&objects, 10), ["c"]);
         assert_eq!(newest_within_budget(&[], 10), [] as [&str; 0]);
+    }
+
+    fn reader_with(bucket: &str, client: aws_sdk_s3::Client) -> AccessLogReader {
+        let config = crate::testing::sdk_config();
+        let reader = AccessLogReader::new(&config, &config);
+        reader.clients.lock().unwrap().insert(
+            bucket.to_owned(),
+            Arc::new(OnceCell::new_with(Some(client))),
+        );
+        reader
+    }
+
+    #[tokio::test]
+    async fn failed_object_is_skipped_and_the_rest_captured() {
+        use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
+        use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+        use aws_sdk_s3::primitives::ByteStream;
+        use aws_sdk_s3::types::Object;
+        use aws_smithy_mocks::{RuleMode, mock, mock_client};
+
+        let listing = mock!(aws_sdk_s3::Client::list_objects_v2).then_output(|| {
+            ListObjectsV2Output::builder()
+                .contents(Object::builder().key("p/a.log").size(10).build())
+                .contents(Object::builder().key("p/b.log").size(10).build())
+                .build()
+        });
+        let good = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|r| r.key() == Some("p/a.log"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(b"ok line\n"))
+                    .build()
+            });
+        let broken = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|r| r.key() == Some("p/b.log"))
+            .then_error(|| GetObjectError::unhandled("access denied"));
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&listing, &good, &broken]);
+
+        let mut ctx = crate::testing::ctx();
+        ctx.access_logs = reader_with("logs-bucket", client);
+        let source = AccessLogSource {
+            bucket: "logs-bucket".to_owned(),
+            label: "alb".to_owned(),
+            prefixes: vec!["p/".to_owned()],
+            in_window: Box::new(|_| true),
+            is_error: |_| true,
+            fields: None,
+        };
+
+        let capture = ctx
+            .access_logs
+            .capture(&ctx, &source, "alb/lb-1")
+            .await
+            .unwrap();
+
+        assert_eq!(capture.lines, 1);
+        assert!(capture.truncated, "one of two files was not captured");
+        let issues = crate::testing::scope_messages(&ctx);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].starts_with("alb p/b.log:"));
+        let _ = std::fs::remove_dir_all(&ctx.root);
     }
 
     #[test]

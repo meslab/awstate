@@ -22,6 +22,7 @@ pub async fn collect_all(ctx: &Ctx, specs: Vec<Spec>) -> Vec<Resource> {
 /// Collects metrics and `CloudWatch` logs for one resource. Failures are
 /// recorded as issues so the rest of the resource is still captured.
 pub async fn collect_one(ctx: &Ctx, spec: Spec) -> Resource {
+    let _permit = ctx.resource_permits.acquire().await;
     let rel_dir = spec.rel_dir();
     let scope = format!("{}/{}/{}", spec.service, spec.kind, spec.id);
     tracing::info!(resource = %scope, "collecting");

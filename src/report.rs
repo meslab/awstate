@@ -1,6 +1,7 @@
 //! Final output: `manifest.json`, `findings.json`, per-service
 //! `events.json`, and the `summary.md` digest meant to be read first by a human or a model.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -10,7 +11,7 @@ use serde::Serialize;
 use crate::cli::Severity;
 use crate::collect::{write_file, write_json};
 use crate::findings::Finding;
-use crate::model::{Ctx, Event, Issue, MetricHead, Resource, ServiceReport, Window, iso_chrono};
+use crate::model::{Ctx, Event, Issue, MetricHead, Resource, ServiceReport, Window, iso_utc};
 
 /// Event groups listed per service in `summary.md`; the JSON file has all
 /// events.
@@ -45,7 +46,7 @@ pub struct RunReport {
 
 #[derive(Serialize)]
 struct ServiceCount {
-    service: String,
+    service: &'static str,
     resources: usize,
     events: usize,
 }
@@ -61,7 +62,7 @@ impl RunReport {
     pub fn new(
         ctx: &Ctx,
         region: &str,
-        services: &[(&str, ServiceReport)],
+        services: &[(&'static str, ServiceReport)],
         findings: &[Finding],
     ) -> Self {
         let path = |name: &str| ctx.root.join(name).display().to_string();
@@ -82,7 +83,7 @@ impl RunReport {
             services: services
                 .iter()
                 .map(|(name, report)| ServiceCount {
-                    service: (*name).to_owned(),
+                    service: name,
                     resources: report.resources.len(),
                     events: report.events.len(),
                 })
@@ -115,8 +116,8 @@ impl RunReport {
         let _ = writeln!(
             out,
             "window:     {} to {} UTC, region {}, metric period {}s",
-            iso_chrono(self.window.start),
-            iso_chrono(self.window.end),
+            iso_utc(self.window.start),
+            iso_utc(self.window.end),
             self.region,
             self.metric_period_seconds
         );
@@ -218,7 +219,7 @@ struct ServiceManifest<'a> {
 pub async fn write(
     ctx: &Ctx,
     region: &str,
-    services: &[(&str, ServiceReport)],
+    services: &[(&'static str, ServiceReport)],
     findings: &[Finding],
 ) -> Result<()> {
     let issues = ctx.issues.snapshot();
@@ -244,7 +245,7 @@ pub async fn write(
     let manifest = Manifest {
         tool: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
-        generated_at: iso_chrono(chrono::Utc::now()),
+        generated_at: iso_utc(chrono::Utc::now()),
         region,
         window: ctx.window,
         metric_period_seconds: ctx.metric_period,
@@ -263,7 +264,7 @@ pub async fn write(
 fn render_summary(
     ctx: &Ctx,
     region: &str,
-    services: &[(&str, ServiceReport)],
+    services: &[(&'static str, ServiceReport)],
     findings: &[Finding],
     issues: &[Issue],
 ) -> String {
@@ -273,8 +274,8 @@ fn render_summary(
     let _ = writeln!(
         md,
         "- Window: {} to {} (UTC)",
-        iso_chrono(ctx.window.start),
-        iso_chrono(ctx.window.end)
+        iso_utc(ctx.window.start),
+        iso_utc(ctx.window.end)
     );
     let _ = writeln!(md, "- Metric period: {}s", ctx.metric_period);
     md.push_str(
@@ -461,11 +462,11 @@ fn render_events(md: &mut String, service: &str, events: &[Event], enabled: bool
     );
     for g in groups.iter().take(SUMMARY_EVENT_LIMIT) {
         let e = g.latest;
-        let source = match (&e.source_type, &e.source) {
-            (Some(t), Some(s)) => format!("{t} {s}"),
-            (None, Some(s)) => s.clone(),
-            (Some(t), None) => t.clone(),
-            (None, None) => String::new(),
+        let source: Cow<'_, str> = match (&e.source_type, &e.source) {
+            (Some(t), Some(s)) => format!("{t} {s}").into(),
+            (None, Some(s)) => s.as_str().into(),
+            (Some(t), None) => t.as_str().into(),
+            (None, None) => "".into(),
         };
         let _ = writeln!(
             md,
@@ -660,7 +661,7 @@ mod tests {
             },
             metric_period_seconds: 300,
             services: vec![ServiceCount {
-                service: "rds".to_owned(),
+                service: "rds",
                 resources: 2,
                 events: 14,
             }],
@@ -671,7 +672,7 @@ mod tests {
             },
             findings: vec![Finding {
                 severity: Severity::Critical,
-                service: "rds".to_owned(),
+                service: "rds",
                 resource: "db-1".to_owned(),
                 check: "storage-low",
                 message: "free storage\n2%".to_owned(),

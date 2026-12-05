@@ -21,7 +21,7 @@ use crate::access_logs::{AccessLogSource, days};
 use crate::cloudtrail::{self, Owner};
 use crate::collect::collect_all;
 use crate::logs::{self, Delivery};
-use crate::model::{Ctx, LogSource, MetricSource, ServiceReport, Spec, iso};
+use crate::model::{Ctx, LogSource, MetricSource, ServiceReport, Spec, iso_aws};
 
 const SERVICE: &str = "cloudfront";
 const NAMESPACE: &str = "AWS/CloudFront";
@@ -222,7 +222,7 @@ async fn distribution_spec(
             })).collect::<Vec<_>>(),
         },
         "additional_metrics": additional,
-        "last_modified": iso(d.last_modified_time()),
+        "last_modified": iso_aws(d.last_modified_time()),
     });
 
     Spec {

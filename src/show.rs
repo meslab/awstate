@@ -202,17 +202,17 @@ fn extra_dimensions(metric: &Value, resource_id: &str) -> String {
 /// time ranges; `messages` adds the distinct message templates.
 pub fn render_events(service: &str, events: &[Value], messages: bool) -> String {
     let mut out = format!("=== {service}: {} events ===\n", events.len());
-    let mut groups: BTreeMap<(String, String), (usize, String, String)> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, &str), (usize, &str, &str)> = BTreeMap::new();
     for e in events {
         let key = (
-            e["source_type"].as_str().unwrap_or("-").to_owned(),
-            e["source"].as_str().unwrap_or("-").to_owned(),
+            e["source_type"].as_str().unwrap_or("-"),
+            e["source"].as_str().unwrap_or("-"),
         );
-        let time = e["time"].as_str().unwrap_or_default().to_owned();
-        let entry = groups.entry(key).or_insert((0, time.clone(), time.clone()));
+        let time = e["time"].as_str().unwrap_or_default();
+        let entry = groups.entry(key).or_insert((0, time, time));
         entry.0 += 1;
         if time < entry.1 {
-            entry.1.clone_from(&time);
+            entry.1 = time;
         }
         if time > entry.2 {
             entry.2 = time;
@@ -225,8 +225,8 @@ pub fn render_events(service: &str, events: &[Value], messages: bool) -> String 
         .map(|((source_type, source), (count, first, last))| {
             vec![
                 count.to_string(),
-                source_type,
-                source,
+                source_type.to_owned(),
+                source.to_owned(),
                 format!("{first} .. {last}"),
             ]
         })

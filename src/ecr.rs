@@ -6,13 +6,15 @@
 //! it is worth flagging before it happens.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use aws_sdk_ecr::Client;
 use aws_sdk_ecr::types::ImageIdentifier;
 use serde::Serialize;
+use tokio::sync::OnceCell;
 
-use crate::model::Ctx;
+use crate::model::{Ctx, shared_cell};
 
 /// Whether an image reference resolves in ECR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,28 +46,22 @@ enum Reference<'a> {
 }
 
 /// Looks up images once per run, however many services share them.
-pub struct ImageChecker {
+pub struct ImageChecker<'a> {
     client: Client,
-    region: String,
-    /// Held across lookups so concurrent services sharing an image wait for
-    /// one lookup instead of each making (and failing) their own.
-    state: futures::lock::Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    images: HashMap<String, ImageStatus>,
+    region: &'a str,
+    images: Mutex<HashMap<String, Arc<OnceCell<ImageStatus>>>>,
     /// Pull-through cache repository prefixes per registry, fetched only
     /// when an image in that registry turns out to be missing.
-    pull_through: HashMap<String, Vec<String>>,
+    pull_through: Mutex<HashMap<String, Arc<OnceCell<Vec<String>>>>>,
 }
 
-impl ImageChecker {
-    pub fn new(client: Client, region: &str) -> Self {
+impl<'a> ImageChecker<'a> {
+    pub fn new(client: Client, region: &'a str) -> Self {
         Self {
             client,
-            region: region.to_owned(),
-            state: futures::lock::Mutex::default(),
+            region,
+            images: Mutex::default(),
+            pull_through: Mutex::default(),
         }
     }
 
@@ -74,41 +70,44 @@ impl ImageChecker {
         let Some(parsed) = parse_image(image).filter(|i| i.region == self.region) else {
             return ImageStatus::Unchecked;
         };
-        let mut state = self.state.lock().await;
-        if let Some(status) = state.images.get(image) {
-            return *status;
-        }
-        let status = match self.describe(&parsed).await {
+        let cell = shared_cell(&self.images, image.to_owned());
+        *cell.get_or_init(|| self.resolve(ctx, &parsed, image)).await
+    }
+
+    async fn resolve(&self, ctx: &Ctx, image: &EcrImage<'_>, name: &str) -> ImageStatus {
+        match self.describe(image).await {
             Ok(true) => ImageStatus::Present,
             Ok(false) => {
-                if !state.pull_through.contains_key(parsed.registry) {
-                    let prefixes = self
-                        .pull_through_prefixes(parsed.registry)
-                        .await
-                        .unwrap_or_else(|err| {
-                            ctx.issues.record(
-                                format!("ecr pull-through cache rules of {}", parsed.registry),
-                                &err,
-                            );
-                            Vec::new()
-                        });
-                    state
-                        .pull_through
-                        .insert(parsed.registry.to_owned(), prefixes);
-                }
-                if is_pull_through(&state.pull_through[parsed.registry], parsed.repository) {
+                if self
+                    .in_pull_through_cache(ctx, image.registry, image.repository)
+                    .await
+                {
                     ImageStatus::NotCached
                 } else {
                     ImageStatus::Missing
                 }
             }
             Err(err) => {
-                ctx.issues.record(format!("ecr image {image}"), &err);
+                ctx.issues.record(format!("ecr image {name}"), &err);
                 ImageStatus::Unchecked
             }
-        };
-        state.images.insert(image.to_owned(), status);
-        status
+        }
+    }
+
+    async fn in_pull_through_cache(&self, ctx: &Ctx, registry: &str, repository: &str) -> bool {
+        let cell = shared_cell(&self.pull_through, registry.to_owned());
+        let prefixes = cell
+            .get_or_init(|| async {
+                self.pull_through_prefixes(registry)
+                    .await
+                    .unwrap_or_else(|err| {
+                        ctx.issues
+                            .record(format!("ecr pull-through cache rules of {registry}"), &err);
+                        Vec::new()
+                    })
+            })
+            .await;
+        is_pull_through(prefixes, repository)
     }
 
     /// Whether the image exists; `Err` only when the answer is unknown.
@@ -232,6 +231,32 @@ mod tests {
         assert!(is_pull_through(&prefixes, "docker-hub/fusionauth/app"));
         assert!(!is_pull_through(&prefixes, "docker-hubble/app"));
         assert!(!is_pull_through(&prefixes, "docker-hub"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_of_one_image_share_a_single_lookup() {
+        use aws_sdk_ecr::operation::describe_images::DescribeImagesOutput;
+        use aws_sdk_ecr::types::ImageDetail;
+        use aws_smithy_mocks::{mock, mock_client};
+
+        let describe = mock!(Client::describe_images).then_output(|| {
+            DescribeImagesOutput::builder()
+                .image_details(ImageDetail::builder().build())
+                .build()
+        });
+        let client = mock_client!(aws_sdk_ecr, [&describe]);
+        let checker = ImageChecker::new(client, "eu-central-1");
+        let ctx = crate::testing::ctx();
+        let image = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/app:1";
+
+        let (first, second) = tokio::join!(checker.check(&ctx, image), checker.check(&ctx, image));
+
+        assert_eq!(
+            (first, second),
+            (ImageStatus::Present, ImageStatus::Present)
+        );
+        assert_eq!(describe.num_calls(), 1);
+        let _ = std::fs::remove_dir_all(&ctx.root);
     }
 
     #[test]

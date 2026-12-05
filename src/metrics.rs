@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use aws_sdk_cloudwatch::types::{DimensionFilter, Metric, MetricDataQuery, MetricStat, ScanBy};
+use futures::{StreamExt, stream};
 
-use crate::model::{Ctx, MetricHead, MetricSeries, MetricSource, MetricSummary, iso};
+use crate::model::{Ctx, MetricHead, MetricSeries, MetricSource, MetricSummary, iso_aws};
 
 /// Statistics requested per metric, with their query-id suffix and the
 /// column they fill.
@@ -26,15 +27,44 @@ const SUM_STATS: [(&str, &str, usize); 1] = [("Sum", "s", 0)];
 /// `GetMetricData` accepts at most 500 queries per request.
 const METRICS_PER_REQUEST: usize = 500 / STATS.len();
 
+/// Requests kept in flight per source. `GetMetricData` is rate-limited per
+/// account, so a source must not fan out as wide as `--concurrency`.
+const CHUNKS_IN_FLIGHT: usize = 4;
+
 /// Fetches every metric matching `source`. Metrics without datapoints in
-/// the window are dropped.
+/// the window are dropped, and a failed chunk is recorded as an issue
+/// without losing the other chunks.
 pub async fn collect(ctx: &Ctx, source: &MetricSource) -> Result<Vec<MetricSeries>> {
     let metrics = discover(ctx, source).await?;
+    let chunks: Vec<_> = stream::iter(metrics.chunks(METRICS_PER_REQUEST))
+        .map(|chunk| fetch(ctx, source, chunk))
+        .buffered(CHUNKS_IN_FLIGHT)
+        .collect()
+        .await;
     let mut out = Vec::with_capacity(metrics.len());
-    for chunk in metrics.chunks(METRICS_PER_REQUEST) {
-        out.extend(fetch(ctx, source, chunk).await?);
+    for chunk in chunks {
+        match chunk {
+            Ok(series) => out.extend(series),
+            Err(err) => ctx.issues.record(
+                format!(
+                    "{} metric data for {}",
+                    source.namespace,
+                    dimension_values(source)
+                ),
+                &err,
+            ),
+        }
     }
     Ok(out)
+}
+
+fn dimension_values(source: &MetricSource) -> String {
+    source
+        .dimensions
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn stats_for(
@@ -55,12 +85,7 @@ async fn discover(ctx: &Ctx, source: &MetricSource) -> Result<Vec<Metric>> {
         .iter()
         .map(|(name, value)| DimensionFilter::builder().name(*name).value(value).build())
         .collect();
-    let value = source
-        .dimensions
-        .iter()
-        .map(|(_, v)| v.as_str())
-        .collect::<Vec<_>>()
-        .join("/");
+    let value = dimension_values(source);
     let mut pages = ctx
         .cw_for(source.us_east_1)
         .list_metrics()
@@ -190,7 +215,7 @@ fn build_series(
 }
 
 fn iso_secs(secs: i64) -> String {
-    iso(&aws_sdk_cloudwatch::primitives::DateTime::from_secs(secs))
+    iso_aws(&aws_sdk_cloudwatch::primitives::DateTime::from_secs(secs))
 }
 
 /// Summarizes a series; `None` when it has no average datapoints.
@@ -210,13 +235,14 @@ fn summarize(points: &Points) -> Option<MetricSummary> {
             if cur.1 > best.1 { cur } else { best }
         });
 
-    let mut sorted = avgs.clone();
-    sorted.sort_by(f64::total_cmp);
     #[allow(clippy::cast_precision_loss)] // datapoint counts are far below 2^52
     let mean = avgs.iter().sum::<f64>() / avgs.len() as f64;
+    let datapoints = avgs.len();
+    let mut sorted = avgs;
+    sorted.sort_by(f64::total_cmp);
 
     Some(MetricSummary {
-        datapoints: avgs.len(),
+        datapoints,
         avg: mean,
         min,
         max,
@@ -301,6 +327,65 @@ mod tests {
         assert_eq!(zero_since(&series(&[3.0, 0.0, 5.0])), None);
         assert_eq!(zero_since(&series(&[0.0, 0.0])), None);
         assert_eq!(zero_since(&series(&[-1.0, -1.0])), None);
+    }
+
+    #[tokio::test]
+    async fn failed_chunk_is_recorded_and_the_other_chunks_are_kept() {
+        use aws_sdk_cloudwatch::operation::get_metric_data::{
+            GetMetricDataError, GetMetricDataOutput,
+        };
+        use aws_sdk_cloudwatch::operation::list_metrics::ListMetricsOutput;
+        use aws_sdk_cloudwatch::primitives::DateTime as AwsDateTime;
+        use aws_sdk_cloudwatch::types::{MetricDataResult, StatusCode};
+        use aws_smithy_mocks::{RuleMode, mock, mock_client};
+
+        let metrics: Vec<Metric> = (0..=METRICS_PER_REQUEST)
+            .map(|i| {
+                Metric::builder()
+                    .namespace("AWS/RDS")
+                    .metric_name(format!("M{i}"))
+                    .build()
+            })
+            .collect();
+        let listing = mock!(aws_sdk_cloudwatch::Client::list_metrics).then_output(move || {
+            ListMetricsOutput::builder()
+                .set_metrics(Some(metrics.clone()))
+                .build()
+        });
+        let first_chunk = mock!(aws_sdk_cloudwatch::Client::get_metric_data)
+            .match_requests(|r| r.metric_data_queries().len() > STATS.len())
+            .then_output(|| {
+                GetMetricDataOutput::builder()
+                    .metric_data_results(
+                        MetricDataResult::builder()
+                            .id("m0a")
+                            .status_code(StatusCode::Complete)
+                            .timestamps(AwsDateTime::from_secs(0))
+                            .values(4.0)
+                            .build(),
+                    )
+                    .build()
+            });
+        let failed_chunk = mock!(aws_sdk_cloudwatch::Client::get_metric_data)
+            .match_requests(|r| r.metric_data_queries().len() == STATS.len())
+            .then_error(|| GetMetricDataError::unhandled("throttled"));
+
+        let mut ctx = crate::testing::ctx();
+        ctx.cw = mock_client!(
+            aws_sdk_cloudwatch,
+            RuleMode::MatchAny,
+            [&listing, &first_chunk, &failed_chunk]
+        );
+        let source = MetricSource::by("AWS/RDS", "DBInstanceIdentifier", "db-1");
+
+        let series = collect(&ctx, &source).await.unwrap();
+
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].head.name, "M0");
+        let issues = crate::testing::scope_messages(&ctx);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].starts_with("AWS/RDS metric data for db-1:"));
+        let _ = std::fs::remove_dir_all(&ctx.root);
     }
 
     #[test]
