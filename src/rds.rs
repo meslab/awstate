@@ -28,10 +28,7 @@ pub async fn collect(ctx: &Ctx, client: &Client) -> ServiceReport {
         if !ctx.events {
             return Vec::new();
         }
-        events(ctx, client).await.unwrap_or_else(|err| {
-            ctx.issues.record("rds events", &err);
-            Vec::new()
-        })
+        events(ctx, client).await
     });
     ServiceReport { resources, events }
 }
@@ -273,7 +270,7 @@ fn cluster_spec(c: &DbCluster) -> Spec {
     }
 }
 
-async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
+async fn events(ctx: &Ctx, client: &Client) -> Vec<Event> {
     let mut pages = client
         .describe_events()
         .start_time(ctx.window.aws_start())
@@ -282,7 +279,13 @@ async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
         .send();
     let mut out = Vec::new();
     while let Some(page) = pages.next().await {
-        let page = page.context("describing RDS events")?;
+        let page = match page.context("describing RDS events") {
+            Ok(page) => page,
+            Err(err) => {
+                ctx.issues.record("rds events", &err);
+                break;
+            }
+        };
         for e in page.events() {
             if !e.source_identifier().is_none_or(|id| ctx.wanted(id)) {
                 continue;
@@ -297,7 +300,7 @@ async fn events(ctx: &Ctx, client: &Client) -> Result<Vec<Event>> {
         }
     }
     out.sort_by(|a, b| a.time.cmp(&b.time));
-    Ok(out)
+    out
 }
 
 /// Downloads log files written during the window through the RDS API,
@@ -342,9 +345,17 @@ async fn download_log_files(
             continue;
         }
 
-        let (text, truncated) = download_log_file(client, instance, &name, budget)
+        let downloaded = download_log_file(client, instance, &name, budget)
             .await
-            .with_context(|| format!("downloading log file {name} of {instance}"))?;
+            .with_context(|| format!("downloading log file {name} of {instance}"));
+        let (text, truncated) = match downloaded {
+            Ok(downloaded) => downloaded,
+            Err(err) => {
+                ctx.issues
+                    .record(format!("rds/instance/{instance} log file {name}"), &err);
+                continue;
+            }
+        };
         budget = budget.saturating_sub(text.len());
 
         let file = if text.is_empty() {

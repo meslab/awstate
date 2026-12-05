@@ -28,7 +28,10 @@ mod waf;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
+use std::time::Duration;
+
 use aws_config::retry::RetryConfig;
+use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::provider::ProvideCredentials;
 use chrono::Utc;
@@ -255,6 +258,7 @@ async fn load_aws_config(args: &Args) -> Result<(SdkConfig, String)> {
     // attempts are not enough to ride out throttling.
     let config = loader
         .retry_config(RetryConfig::adaptive().with_max_attempts(10))
+        .timeout_config(request_timeouts())
         .load()
         .await;
     let Some(region) = config.region().map(ToString::to_string) else {
@@ -277,6 +281,17 @@ async fn load_aws_config(args: &Args) -> Result<(SdkConfig, String)> {
         .await
         .map_err(|err| anyhow::Error::new(err).context(unavailable()))?;
     Ok((config, region))
+}
+
+/// The SDK default is no timeout, so one stalled connection would hang the
+/// whole run. S3 object bodies are streamed after `send` returns, so these
+/// do not bound that read.
+fn request_timeouts() -> TimeoutConfig {
+    TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .operation_attempt_timeout(Duration::from_secs(120))
+        .operation_timeout(Duration::from_secs(300))
+        .build()
 }
 
 fn resolve_window(args: &Args) -> Result<Window> {

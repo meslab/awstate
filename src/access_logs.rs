@@ -69,11 +69,19 @@ impl AccessLogReader {
         let mut files: Vec<Vec<String>> = Vec::new();
         let mut lines = 0usize;
         let mut line_limit_hit = false;
+        let client_ref = &client;
+        let bucket = source.bucket.as_str();
         let mut downloads = stream::iter(selected)
-            .map(|key| download(&client, &source.bucket, key))
+            .map(|key| async move { (key, download(client_ref, bucket, key).await) })
             .buffered(ctx.concurrency);
-        while let Some(text) = downloads.next().await {
-            let text = text?;
+        while let Some((key, downloaded_text)) = downloads.next().await {
+            let text = match downloaded_text {
+                Ok(text) => text,
+                Err(err) => {
+                    ctx.issues.record(format!("{} {key}", source.label), &err);
+                    continue;
+                }
+            };
             let mut kept = Vec::new();
             for line in text.lines() {
                 if let Some(fields) = line.strip_prefix("#Fields:") {
